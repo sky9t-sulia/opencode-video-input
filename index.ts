@@ -85,8 +85,12 @@ export default Plugin.define({
       try {
         const r = (await (ctx.session as unknown as { get: (q: object) => Promise<any> }).get({ sessionID })) as any
         const info = r?.data ?? r
-        if (typeof info?.directory === "string") return info.directory
-      } catch {}
+        log("session lookup", sessionID, info?.location?.directory ?? info?.directory ?? "no directory")
+        const dir = info?.location?.directory ?? info?.directory      // 2.6: location.directory
+        if (typeof dir === "string" && dir) return dir
+      } catch (e) {
+        log("session lookup failed", sessionID, String(e))
+      }
       return process.cwd()
     }
     const result = (text: string, mp4: Buffer, name: string, saveTo: string | undefined, dir: string) => {

@@ -226,7 +226,7 @@ export const recordPage = async (o: RecordOptions): Promise<Recording> => {
     await s("Log.enable")
     await s("Emulation.setDeviceMetricsOverride", { width: o.width, height: o.height, deviceScaleFactor: 1, mobile: false })
     const nav = await s("Page.navigate", { url: o.url })
-    if (nav.errorText) throw new Error(`the page could not be opened: ${nav.errorText}`)
+    if (nav.errorText) throw new Error(`the page could not be opened: ${nav.errorText} (${o.url})`)
     await withTimeout(load, 30_000, "loading the page").catch((e) => logs.push(String(e.message)))
     await sleep(o.waitMs, o.signal)
     if (o.script) {
