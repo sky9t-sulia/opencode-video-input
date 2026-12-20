@@ -120,6 +120,9 @@ input. The server cut each video into frame pairs itself.
 
 - Attached video (`opencode run -f clip.mp4 …`): the video reached the model as native video in 4 of 4 runs.
 - Video opened by the agent with `read`: the video reached the model and it answered from it.
+- `record_page` with Chrome 159: the agent used it unprompted on a buggy 2D canvas animation, found the bug in the video,
+  fixed it and recorded again to confirm. A 3-second recording took about 4 seconds.
+- `record_screen` on GNOME 51 (Wayland): full screen and a region, recorded and encoded.
 - Chat Completions only. The Responses path is covered by unit tests, not by a live run.
 
 What the model makes of a video is up to the model and the server's sampling. For example, a 6-spoke wheel turning backwards
