@@ -38,7 +38,7 @@ Screen capture backends:
 | Linux, X11 | ffmpeg `x11grab` | not yet |
 | Linux, other Wayland desktops | `wf-recorder` | not yet |
 | macOS | ffmpeg `avfoundation` (grant Screen Recording to the app running OpenCode) | not yet |
-| Windows | ffmpeg `gdigrab` | not yet |
+| Windows | ffmpeg `gdigrab` | yes — full screen (Windows 11, OpenCode 2.6.4, ffmpeg 9.1); region capture not yet |
 
 Game engines: any game window works with `record_screen`. Godot can also record a scene itself without dropping frames
 (`godot --write-movie clip.avi --fixed-fps 30 --quit-after 120`). The agent can run that and open the file with `read`;
@@ -64,8 +64,8 @@ The swap runs again on every request, so a session never stores a part the provi
 - OpenCode 2.6 or later (V2 plugins).
 - A server that accepts `video_url` parts in `/v1/chat/completions` (or `input_video` on `/v1/responses`). Most servers
   that accept only images reject video with a 400.
-- The model must declare video input in your config. In OpenCode V2 that is `capabilities.input`. The V1 key `modalities` is
-  not read for this.
+- The model must declare video input in your config. In OpenCode V2 that is `capabilities.input`. The V1 key `modalities`
+  is not read for this.
 
 ## Install
 
@@ -113,6 +113,9 @@ OpenCode installs npm plugins itself at startup. For a local checkout, use
 | `browserArgs` | none | Extra browser switches, for example GPU flags. |
 | `ffmpeg` | found on PATH | ffmpeg executable. |
 
+On Windows, installing ffmpeg after OpenCode started leaves the background service's PATH stale, so automatic ffmpeg
+discovery misses it until the service restarts. Pass `ffmpeg` explicitly, or restart, in that case.
+
 ## Tested
 
 All tests were on OpenCode 2.6.6 (Linux), with a local OpenAI-compatible server (Strata) serving Qwen4-35B-A3B with video
@@ -121,9 +124,16 @@ input. The server cut each video into frame pairs itself.
 - Attached video (`opencode run -f clip.mp4 …`): the video reached the model as native video in 4 of 4 runs.
 - Video opened by the agent with `read`: the video reached the model and it answered from it.
 - `record_page` with Chrome 159: the agent used it unprompted on a buggy 2D canvas animation, found the bug in the video,
-  fixed it and recorded again to confirm. A 3-second recording took about 4 seconds.
+  fixed it, and recorded again to confirm the fix. A 3-second recording took about 4 seconds.
 - `record_screen` on GNOME 51 (Wayland): full screen and a region, recorded and encoded.
 - Chat Completions only. The Responses path is covered by unit tests, not by a live run.
+
+Windows 11, OpenCode 2.6.4 (x64), ffmpeg 9.1 from winget, model served by Strata on a separate Linux host:
+
+- `record_page` end to end: Chrome found in `Program Files` without a PATH entry, headless recording, h264 1280×720 at
+  30 fps, and the mp4 reaching the model as real video (verified by watching it) in 3 of 3 runs, twice deterministic.
+- `record_screen` backend: full-screen `gdigrab` recorded and encoded (2560×1600 at 30 fps), frames verified as real
+  desktop content. Region capture was not exercised.
 
 What the model makes of a video is up to the model and the server's sampling. For example, a 6-spoke wheel turning backwards
 was caught in one direct API test and missed in two OpenCode runs, while a bird flying backwards was caught every time.
@@ -135,6 +145,10 @@ was caught in one direct API test and missed in two OpenCode runs, while a bird 
 - OpenCode still counts the marker as text, so its token estimate for the request is low by the size of the video.
 - This works around a deliberate OpenCode check. If a provider rejects the video, that request fails with the provider's
   error, but the stored session stays as it was.
+- The built-in OpenCode Desktop browser pane cannot be recorded by this plugin, or by any third-party plugin: the host
+  confines third-party plugins away from the session's browser tabs, and its DevTools allow-list has no
+  `Page.startScreencast`. Recording that pane is possible only agent-orchestrated (for example `MediaRecorder` inside the
+  page, retrieved through the browser tools), not as a plugin feature.
 
 ## Development
 
