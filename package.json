@@ -1,7 +1,7 @@
 {
   "name": "opencode-video-input",
-  "version": "0.2.3",
-  "description": "OpenCode V2 plugin: video for Chat Completions / Responses models. Carries video attachments past the Gemini-only media gate (anomalyco/opencode#69773), and adds record_page / record_screen tools so the agent can record what it built and watch it.",
+  "version": "0.2.4",
+  "description": "OpenCode V2 plugin: video for Chat Completions / Responses models. Carries video attachments past the Gemini-only media gate (anomalyco/opencode#69773), and adds record_page / record_tab / record_screen / watch_video tools so the agent can record what it built and watch it, choosing a motion or detail mode.",
   "type": "module",
   "license": "MIT",
   "author": "Suleiman Umudov",

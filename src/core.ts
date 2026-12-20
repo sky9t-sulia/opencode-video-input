@@ -48,9 +48,20 @@ export type VideoLoader = (path: string, mime: string) => string | undefined
 
 export const marker = (token: string) => `${MARK_OPEN}${token}${MARK_CLOSE}`
 
+type AnyRecord = Record<string, any>
+
+/**
+ * A hidden video: its URL, and extra fields for the server's video part, such as `mode` ("motion" or "detail") for Strata,
+ * which reads them next to `url` in a Chat video_url object or on a Responses input_video part.
+ */
+export type VideoEntry = { url: string; extra?: AnyRecord }
+
+/** A short stable key for a video URL (sha256 prefix). */
+export const videoKey = (url: string) => createHash("sha256").update(url).digest("hex").slice(0, 24)
+
 /** The videos hidden behind markers, newest last; the oldest go first past `limit` entries. */
 export class VideoStore {
-  private readonly items = new Map<string, string>()
+  private readonly items = new Map<string, VideoEntry>()
   readonly limit: number
   constructor(limit = 64) {
     this.limit = limit
@@ -58,19 +69,28 @@ export class VideoStore {
   get size() {
     return this.items.size
   }
-  put(url: string): string {
-    const token = createHash("sha256").update(url).digest("hex").slice(0, 24)
+  put(url: string, extra?: AnyRecord): string {
+    const hasExtra = extra && Object.keys(extra).length > 0
+    const token = videoKey(hasExtra ? `${url}\0${JSON.stringify(extra)}` : url)
     this.items.delete(token)
-    this.items.set(token, url)
+    this.items.set(token, hasExtra ? { url, extra } : { url })
     while (this.items.size > this.limit) this.items.delete(this.items.keys().next().value as string)
     return token
   }
-  get(token: string): string | undefined {
+  get(token: string): VideoEntry | undefined {
     return this.items.get(token)
   }
 }
 
-type AnyRecord = Record<string, any>
+/** What hideVideos may use besides the message parts. */
+export type HideOptions = {
+  /** Largest inline video, in base64 characters. Default 200 MiB. */
+  maxBytes?: number
+  /** Reads a video a user message names only by path (OpenCode Desktop's "Attached file: `path`"). */
+  load?: VideoLoader
+  /** Extra fields for a video's part (by its URL), for example the mode a tool call asked for. */
+  extraOf?: (url: string) => AnyRecord | undefined
+}
 
 /** A media asset's source as a URL the provider can read: a data: URL for inline bytes, the URL itself for a remote one. */
 export const assetUrl = (media: AnyRecord | undefined, mime: string): string | undefined => {
@@ -85,7 +105,7 @@ export const assetUrl = (media: AnyRecord | undefined, mime: string): string | u
 const textPart = (text: string) => ({ type: "text", text })
 
 /** One message part: a video part -> a text marker (stored), anything else unchanged. */
-const hidePart = (part: AnyRecord, store: VideoStore, maxBytes: number): AnyRecord => {
+const hidePart = (part: AnyRecord, store: VideoStore, maxBytes: number, extraOf: HideOptions["extraOf"]): AnyRecord => {
   if (part?.type === "media") {
     let mime = String(part.media?.mediaType ?? part.media?.source?.mediaType ?? "")
     // a video attached as application/octet-stream (or with no type): its file name says what it is
@@ -93,7 +113,7 @@ const hidePart = (part: AnyRecord, store: VideoStore, maxBytes: number): AnyReco
     if (!isVideoMime(mime)) return part
     const url = assetUrl(part.media, mime)
     if (!url || (url.startsWith("data:") && url.length > maxBytes)) return part
-    return textPart(marker(store.put(url)))
+    return textPart(marker(store.put(url, extraOf?.(url))))
   }
   if (part?.type === "tool-result" && part.result?.type === "content" && Array.isArray(part.result.value)) {
     let changed = false
@@ -102,7 +122,7 @@ const hidePart = (part: AnyRecord, store: VideoStore, maxBytes: number): AnyReco
       if (item.uri.startsWith("data:") && item.uri.length > maxBytes) return item
       if (!/^(data:|https?:)/i.test(item.uri)) return item
       changed = true
-      return { type: "text", text: marker(store.put(item.uri)) }
+      return { type: "text", text: marker(store.put(item.uri, extraOf?.(item.uri))) }
     })
     return changed ? { ...part, result: { ...part.result, value } } : part
   }
@@ -114,14 +134,16 @@ const hidePart = (part: AnyRecord, store: VideoStore, maxBytes: number): AnyReco
  * path ("Attached file: `/path/clip.mp4`") also gets a marker, right after that text.  Returns how many videos were hidden; edits
  * `messages` in place.
  */
-export const hideVideos = (messages: AnyRecord[], store: VideoStore, maxBytes = 200 * 1024 * 1024, load?: VideoLoader): number => {
+export const hideVideos = (messages: AnyRecord[], store: VideoStore, o: HideOptions = {}): number => {
+  const { load, extraOf } = o
+  const maxBytes = o.maxBytes ?? 200 * 1024 * 1024
   let count = 0
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i]
     if (!message || !Array.isArray(message.content)) continue
     let changed = false
     let content: AnyRecord[] = message.content.map((part: AnyRecord) => {
-      const out = hidePart(part, store, maxBytes)
+      const out = hidePart(part, store, maxBytes, extraOf)
       if (out !== part) {
         changed = true
         count += countMarkers(out)
@@ -137,7 +159,7 @@ export const hideVideos = (messages: AnyRecord[], store: VideoStore, maxBytes = 
         for (const path of attachedVideoPaths(part.text)) {
           const url = load(path, videoMimeOf(path)!)
           if (!url || (url.startsWith("data:") && url.length > maxBytes)) continue
-          expanded.push(textPart(marker(store.put(url))))
+          expanded.push(textPart(marker(store.put(url, extraOf?.(url)))))
           changed = true
           count++
         }
@@ -154,15 +176,15 @@ const countMarkers = (value: unknown): number => {
   return (text.match(MARK_RE) ?? []).length
 }
 
-/** Text with markers -> its pieces in order: strings and video URLs ({ url }).  Unknown tokens stay as text. */
-export const splitMarkers = (text: string, store: VideoStore): Array<string | { url: string }> => {
-  const out: Array<string | { url: string }> = []
+/** Text with markers -> its pieces in order: strings and hidden videos ({ url, extra }).  Unknown tokens stay as text. */
+export const splitMarkers = (text: string, store: VideoStore): Array<string | VideoEntry> => {
+  const out: Array<string | VideoEntry> = []
   let at = 0
   for (const m of text.matchAll(MARK_RE)) {
-    const url = store.get(m[1])
-    if (!url) continue
+    const entry = store.get(m[1])
+    if (!entry) continue
     if (m.index! > at) out.push(text.slice(at, m.index))
-    out.push({ url })
+    out.push(entry)
     at = m.index! + m[0].length
   }
   if (at < text.length) out.push(text.slice(at))
@@ -173,10 +195,10 @@ const NOTE = "[video attached in the next user message]"
 
 type Dialect = {
   text: string                                                 // the text part type of a user message
-  video: (url: string) => AnyRecord
+  video: (v: VideoEntry) => AnyRecord
 }
-const CHAT: Dialect = { text: "text", video: (url) => ({ type: "video_url", video_url: { url } }) }
-const RESPONSES: Dialect = { text: "input_text", video: (url) => ({ type: "input_video", video_url: url }) }
+const CHAT: Dialect = { text: "text", video: (v) => ({ type: "video_url", video_url: { url: v.url, ...v.extra } }) }
+const RESPONSES: Dialect = { text: "input_text", video: (v) => ({ type: "input_video", video_url: v.url, ...v.extra }) }
 
 /** User content with markers -> parts: text pieces and video parts, in order. */
 const userParts = (content: unknown, store: VideoStore, d: Dialect): { parts: AnyRecord[]; videos: number } | undefined => {
@@ -187,7 +209,7 @@ const userParts = (content: unknown, store: VideoStore, d: Dialect): { parts: An
       if (typeof piece === "string") {
         if (piece) parts.push({ type, text: piece })
       } else {
-        parts.push(d.video(piece.url))
+        parts.push(d.video(piece))
         videos++
       }
     }
@@ -203,12 +225,12 @@ const userParts = (content: unknown, store: VideoStore, d: Dialect): { parts: An
 }
 
 /** Markers in a non-user place (tool output, assistant text) -> a note there, and the videos for a following user message. */
-const pullOut = (value: unknown, store: VideoStore, found: string[]): unknown => {
+const pullOut = (value: unknown, store: VideoStore, found: VideoEntry[]): unknown => {
   const swap = (text: string) =>
     text.replace(MARK_RE, (whole, token) => {
-      const url = store.get(token)
-      if (!url) return whole
-      found.push(url)
+      const entry = store.get(token)
+      if (!entry) return whole
+      found.push(entry)
       return NOTE
     })
   if (typeof value === "string") return swap(value)
@@ -230,11 +252,11 @@ const restoreList = (body: AnyRecord, key: "messages" | "input", store: VideoSto
   const list: AnyRecord[] = body[key]
   const out: AnyRecord[] = []
   let restored = 0
-  let pending: string[] = []
+  let pending: VideoEntry[] = []
   const flush = () => {
     if (!pending.length) return
     const intro = key === "messages" ? { type: "text", text: "Video returned by the tool call above:" } : { type: "input_text", text: "Video returned by the tool call above:" }
-    out.push({ role: "user", content: [intro, ...pending.map((url) => d.video(url))] })
+    out.push({ role: "user", content: [intro, ...pending.map((v) => d.video(v))] })
     restored += pending.length
     pending = []
   }
@@ -253,14 +275,14 @@ const restoreList = (body: AnyRecord, key: "messages" | "input", store: VideoSto
     }
     if (isToolOutput) {
       const field = key === "messages" ? "content" : "output"
-      const found: string[] = []
+      const found: VideoEntry[] = []
       const value = pullOut(item[field], store, found)
       pending.push(...found)
       out.push(found.length ? { ...item, [field]: value } : item)
       continue
     }
     // assistant / system / other items: a marker there (the model echoed one) becomes plain text without the video
-    const found: string[] = []
+    const found: VideoEntry[] = []
     const content = pullOut(item?.content, store, found)
     out.push(found.length ? { ...item, content: typeof content === "string" ? content.split(NOTE).join("[video]") : content } : item)
   }

@@ -5,8 +5,8 @@ import { tmpdir } from "node:os"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { Plugin } from "@opencode/plugin"
-import { hideVideos, MARK_OPEN, restoreVideos, VideoStore, type VideoLoader } from "./src/core.ts"
-import { recordPage, toUrl } from "./src/recorder.ts"
+import { hideVideos, MARK_OPEN, restoreVideos, videoKey, videoMimeOf, VideoStore, type VideoLoader } from "./src/core.ts"
+import { findFfmpeg, recordPage, toUrl, trimVideo } from "./src/recorder.ts"
 import { recordScreen } from "./src/screen.ts"
 import { recordTab, shapeOf } from "./src/tab.ts"
 
@@ -29,6 +29,8 @@ type Options = {
   recordScreen?: boolean
   /** Add the record_tab tool (a tab of OpenCode Desktop's built-in browser, through OpenCode's browser tools). Default true. */
   recordTab?: boolean
+  /** Add the watch_video tool (a video file, whole or a part, in a chosen mode). Default true. */
+  watchVideo?: boolean
   /** Longest recording a tool call may ask for, in seconds. Default 15. */
   maxSeconds?: number
   /** Chrome / Chromium / Edge executable for record_page. Default: found on PATH or in the usual install folders. */
@@ -58,6 +60,7 @@ export default Plugin.define({
       }
     }
     const store = new VideoStore()
+    const maxBytes = opts.maxBytes ?? 200 * 1024 * 1024
 
     // The resolved model (provider defaults, config and models.dev merged), from OpenCode's model list; cached for a few seconds.
     let cache: { at: number; models: ModelInfo[] } | undefined
@@ -97,20 +100,43 @@ export default Plugin.define({
       }
       return process.cwd()
     }
-    const result = (text: string, mp4: Buffer, name: string, saveTo: string | undefined, dir: string) => {
+    // The sampling mode a tool call asked for, by the video's key; the context hook puts it into that video's part.
+    // Kept in memory only: after OpenCode restarts, an older video goes back to the server's default.
+    const modes = new Map<string, string>()
+    const modeOf = (v: unknown) => (v === "motion" || v === "detail" ? v : undefined)
+    const result = (text: string, video: Buffer, name: string, saveTo: string | undefined, dir: string, mode?: string, mime = "video/mp4") => {
       let note = ""
       if (saveTo) {
         const path = resolve(dir, saveTo)
         mkdirSync(dirname(path), { recursive: true })
-        writeFileSync(path, mp4)
+        writeFileSync(path, video)
         note = ` Saved to ${path}.`
       }
+      const uri = `data:${mime};base64,${video.toString("base64")}`
+      if (mode) {
+        modes.set(videoKey(uri), mode)
+        while (modes.size > 256) modes.delete(modes.keys().next().value as string)
+      }
+      // said when the model reads the result: what it is looking at, and the other way to look
+      const how =
+        mode === "detail"
+          ? ` Mode: detail (fewer frames, higher resolution). If the motion is hard to follow, call the tool again with mode "motion".`
+          : ` Mode: ${mode ?? "default"} (many frames, lower resolution). If small text or fine detail is hard to read, call the tool again with mode "detail".`
       return {
         content: [
-          { type: "text" as const, text: text + note },
-          { type: "file" as const, uri: `data:video/mp4;base64,${mp4.toString("base64")}`, mime: "video/mp4", name },
+          { type: "text" as const, text: text + note + how },
+          { type: "file" as const, uri, mime, name },
         ],
       }
+    }
+    // How the server should sample a video: Strata reads `mode` next to the video's url; a server without it may ignore it
+    const MODE_PROP = {
+      type: "string",
+      enum: ["motion", "detail"],
+      description:
+        "How the server samples the video. \"motion\" (the default): many frames at a lower resolution, for direction, speed, " +
+        "timing and smoothness (animations, physics, anything moving fast). \"detail\": fewer frames at a higher resolution, " +
+        "for reading text and UI, small objects and layout. Watch again in the other mode when the first look was not enough.",
     }
     const tools: Array<Record<string, unknown>> = []
     if (opts.recordPage !== false)
@@ -134,6 +160,7 @@ export default Plugin.define({
             fps: { type: "number", description: "Frame rate of the video. Default 30." },
             script: { type: "string", description: "JavaScript run in the page right before recording; a returned promise is awaited." },
             save_to: { type: "string", description: "Also save the mp4 to this path (relative to the project)." },
+            mode: MODE_PROP,
           },
           required: ["url"],
           additionalProperties: false,
@@ -156,7 +183,7 @@ export default Plugin.define({
           })
           log("record_page", url, `${r.seconds.toFixed(1)} s`, `${r.frames} frames`, `${r.mp4.length} bytes`)
           const logs = r.console.length ? `\nPage console (${r.console.length}):\n${r.console.slice(-20).join("\n")}` : "\nPage console: no errors or warnings."
-          return result(`Recorded ${r.seconds.toFixed(1)} s of ${url} (${r.frames} frames captured). The video is attached.${logs}`, r.mp4, "page.mp4", input.save_to, dir)
+          return result(`Recorded ${r.seconds.toFixed(1)} s of ${url} (${r.frames} frames captured). The video is attached.${logs}`, r.mp4, "page.mp4", input.save_to, dir, modeOf(input.mode))
         },
       })
     if (opts.recordScreen === true)
@@ -177,6 +204,7 @@ export default Plugin.define({
             height: { type: "number", description: "Region height." },
             fps: { type: "number", description: "Frame rate of the video. Default 15." },
             save_to: { type: "string", description: "Also save the mp4 to this path (relative to the project)." },
+            mode: MODE_PROP,
           },
           additionalProperties: false,
         },
@@ -188,7 +216,7 @@ export default Plugin.define({
           const r = await recordScreen({ seconds: secs, region, fps: int(input.fps, 15, 1, 60), maxSide: 1920, ffmpeg: opts.ffmpeg, signal: tctx.signal })
           log("record_screen", r.backend, region ?? "full screen", `${r.mp4.length} bytes`)
           const what = region ? `the region ${region.width}x${region.height} at (${region.x}, ${region.y})` : "the whole screen"
-          return result(`Recorded ${secs} s of ${what} (${r.backend}, video ${r.width}x${r.height}). The video is attached.`, r.mp4, "screen.mp4", input.save_to, dir)
+          return result(`Recorded ${secs} s of ${what} (${r.backend}, video ${r.width}x${r.height}). The video is attached.`, r.mp4, "screen.mp4", input.save_to, dir, modeOf(input.mode))
         },
       })
     // OpenCode's own browser tools ("screenshot" in namespace "browser", "list" in "browser.tabs", ...), run as part of this
@@ -224,6 +252,7 @@ export default Plugin.define({
             max_width: { type: "number", description: "Largest screenshot width in pixels, 100 to 4000. Default 960; smaller is faster." },
             script: { type: "string", description: "JavaScript run in the tab right before recording." },
             save_to: { type: "string", description: "Also save the mp4 to this path (relative to the project)." },
+            mode: MODE_PROP,
           },
           additionalProperties: false,
         },
@@ -245,7 +274,54 @@ export default Plugin.define({
           log("record_tab", r.tabID, r.url ?? "", `${r.seconds.toFixed(1)} s`, `${r.frames} frames`, `${rate.toFixed(1)} fps`, `${r.mp4.length} bytes`)
           const what = r.url ? `${r.title ? `"${r.title}" ` : ""}${r.url}` : `tab ${r.tabID}`
           const script = r.scriptResult === undefined ? "" : `\nScript result: ${JSON.stringify(r.scriptResult).slice(0, 500)}`
-          return result(`Recorded ${r.seconds.toFixed(1)} s of ${what} (${r.frames} screenshots, about ${rate.toFixed(1)} per second). The video is attached.${script}`, r.mp4, "tab.mp4", input.save_to, dir)
+          return result(`Recorded ${r.seconds.toFixed(1)} s of ${what} (${r.frames} screenshots, about ${rate.toFixed(1)} per second). The video is attached.${script}`, r.mp4, "tab.mp4", input.save_to, dir, modeOf(input.mode))
+        },
+      })
+    if (opts.watchVideo !== false)
+      tools.push({
+        name: "watch_video",
+        options: { codemode: false },
+        description:
+          "Watch a video file: one the person attached, one a program wrote (a game's or engine's own recording, a render, a " +
+          "screen capture), or any other on disk. Choose `mode` for what you need to see, and `start` / `end` to watch only a " +
+          "part of a long video. Use it again in the other mode, or on a shorter part, when one look was not enough.",
+        input: {
+          type: "object",
+          properties: {
+            path: { type: "string", description: "The video file (absolute, or relative to the project)." },
+            mode: MODE_PROP,
+            start: { type: "number", description: "Watch from this second. Default: the beginning." },
+            end: { type: "number", description: "Watch up to this second. Default: the end." },
+          },
+          required: ["path"],
+          additionalProperties: false,
+        },
+        execute: async (input: any, tctx: { sessionID: string; signal?: AbortSignal }) => {
+          const dir = await sessionDir(tctx.sessionID)
+          const raw = String(input.path)
+          const file = raw.startsWith("file:") ? fileURLToPath(raw) : resolve(dir, raw)
+          const st = statSync(file)
+          if (!st.isFile()) throw new Error(`${file} is not a file`)
+          const num = (v: unknown) => (typeof v === "number" && isFinite(v) && v >= 0 ? v : undefined)
+          const start = num(input.start)
+          const end = num(input.end)
+          if (start !== undefined && end !== undefined && end <= start) throw new Error("end must be after start")
+          let video: Buffer
+          let mime = videoMimeOf(file) ?? "video/mp4"
+          if (start !== undefined || end !== undefined) {
+            const ffmpeg = findFfmpeg(opts.ffmpeg)
+            if (!ffmpeg) throw new Error("cutting a part needs ffmpeg on PATH (set the plugin's ffmpeg option), or watch the whole video")
+            video = await trimVideo(file, start, end, ffmpeg)
+            mime = "video/mp4"
+          } else {
+            if (Math.ceil(st.size / 3) * 4 > maxBytes) throw new Error(`the video is ${(st.size / 1048576).toFixed(1)} MiB, over the plugin's maxBytes; watch a part of it with start and end`)
+            video = readFileSync(file)
+          }
+          if (Math.ceil(video.length / 3) * 4 > maxBytes) throw new Error(`the part is ${(video.length / 1048576).toFixed(1)} MiB, over the plugin's maxBytes; watch a shorter part`)
+          const mode = modeOf(input.mode)
+          const part = start !== undefined || end !== undefined ? `, from ${start ?? 0} s to ${end ?? "the end"}${end !== undefined ? " s" : ""}` : ""
+          log("watch_video", file, mode ?? "default mode", part, `${video.length} bytes`)
+          return result(`Watching ${file}${part}. The video is attached.`, video, file.split(/[\\/]/).pop() || "video.mp4", undefined, dir, mode, mime)
         },
       })
     if (tools.length)
@@ -255,7 +331,6 @@ export default Plugin.define({
 
     // A video the user attached by path only (OpenCode Desktop does that for files it types as application/octet-stream):
     // read from disk once per file version, a few kept.  Absolute paths only; a path from another machine is skipped.
-    const maxBytes = opts.maxBytes ?? 200 * 1024 * 1024
     const files = new Map<string, string>()
     const loadFile: VideoLoader = (path, mime) => {
       try {
@@ -285,7 +360,14 @@ export default Plugin.define({
       const ok = await applies(event.model)
       log("context", `${event.model.providerID}/${event.model.id}`, "applies", ok)
       if (!ok) return
-      const n = hideVideos(event.messages as unknown as Record<string, any>[], store, maxBytes, loadFile)
+      const n = hideVideos(event.messages as unknown as Record<string, any>[], store, {
+        maxBytes,
+        load: loadFile,
+        extraOf: (url) => {
+          const mode = modes.size ? modes.get(videoKey(url)) : undefined
+          return mode ? { mode } : undefined
+        },
+      })
       if (n) log(`${n} video(s) carried past OpenCode's media gate`)
     })
 

@@ -100,7 +100,7 @@ test("a video attached by path only (OpenCode Desktop: application/octet-stream)
     { role: "user", content: [{ type: "text", text }] },
     { role: "assistant", content: [{ type: "text", text: "Attached file: `/home/me/other.mp4`" }] },
   ]
-  assert.equal(hideVideos(messages, store, undefined, load), 1)
+  assert.equal(hideVideos(messages, store, { load }), 1)
   assert.deepEqual(read, ["/home/me/Downloads/sample-5s.mp4 video/mp4", "/home/me/missing.webm video/webm"])
   assert.equal(messages[0].content.length, 2)
   assert.equal(messages[0].content[0].text, text)
@@ -125,11 +125,29 @@ test("a media part typed application/octet-stream with a video file name is carr
     { role: "user", content: [{ type: "media", media: { source: { type: "base64", data: b64 }, mediaType: "application/octet-stream" }, filename: "clip.webm" }] },
   ]
   let loaded = 0
-  assert.equal(hideVideos(messages, store, undefined, () => (loaded++, dataUrl)), 1)
+  assert.equal(hideVideos(messages, store, { load: () => (loaded++, dataUrl) }), 1)
   assert.equal(loaded, 0)
   const body: any = { messages: [{ role: "user", content: messages[0].content[0].text }] }
   restoreVideos(body, store)
   assert.deepEqual(body.messages[0].content, [{ type: "video_url", video_url: { url: `data:video/webm;base64,${b64}` } }])
+})
+
+test("a mode a tool asked for travels in the video part (Chat: inside video_url; Responses: on the part)", () => {
+  const store = new VideoStore()
+  const messages: any[] = [
+    { role: "tool", content: [{ type: "tool-result", id: "c1", name: "watch_video", result: { type: "content", value: [{ type: "file", mime: "video/mp4", uri: dataUrl }] } }] },
+  ]
+  hideVideos(messages, store, { extraOf: (url) => (url === dataUrl ? { mode: "detail" } : undefined) })
+  const token = messages[0].content[0].result.value[0].text
+  const chat: any = { messages: [{ role: "tool", tool_call_id: "c1", content: token }] }
+  restoreVideos(chat, store)
+  assert.deepEqual(chat.messages[1].content[1], { type: "video_url", video_url: { url: dataUrl, mode: "detail" } })
+  const responses: any = { input: [{ type: "function_call_output", call_id: "c1", output: token }] }
+  restoreVideos(responses, store)
+  assert.deepEqual(responses.input[1].content[1], { type: "input_video", video_url: dataUrl, mode: "detail" })
+  // the same video without a mode is another entry, and its part has no extra fields
+  assert.notEqual(store.put(dataUrl), store.put(dataUrl, { mode: "detail" }))
+  assert.deepEqual(store.get(store.put(dataUrl)), { url: dataUrl })
 })
 
 test("the same video gets the same marker (stable prompts for prefix caches)", () => {

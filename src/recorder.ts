@@ -206,6 +206,25 @@ export const encodeFrames = async (frames: Array<{ data: string; t: number }>, e
   return readFile(out)
 }
 
+/** The part of a video file from `start` to `end` seconds (either may be left out), re-encoded to an H.264 mp4 without audio. */
+export const trimVideo = async (file: string, start: number | undefined, end: number | undefined, ffmpeg: string) => {
+  const work = await mkdtemp(join(tmpdir(), "opencode-trim-"))
+  try {
+    const out = join(work, "part.mp4")
+    await run(ffmpeg, [
+      "-v", "error", "-y",
+      ...(start !== undefined ? ["-ss", String(start)] : []),
+      "-i", file,
+      ...(end !== undefined ? ["-t", String(Math.max(0.1, end - (start ?? 0)))] : []),
+      "-an", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+      "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-movflags", "+faststart", out,
+    ])
+    return readFile(out)
+  } finally {
+    await rm(work, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
 const consoleText = (args: any[] | undefined) =>
   (args ?? []).map((a) => (a?.value !== undefined ? String(a.value) : a?.description ?? a?.type ?? "")).join(" ").slice(0, 500)
 

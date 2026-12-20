@@ -29,7 +29,21 @@ A screenshot shows one moment; a video shows direction, timing and smoothness.
 | `record_tab` (on by default) | A tab of OpenCode Desktop's built-in browser, as it is now, with whatever the agent or the person clicked or typed in it. It calls OpenCode's own browser tools, so the browser permissions you set apply. Fewer frames per second than `record_page` (see Limits). | OpenCode Desktop, ffmpeg |
 | `record_screen` (opt-in: `"recordScreen": true`) | The real screen, or a region of it in screen pixels: desktop apps, games, native windows. | ffmpeg; on GNOME Wayland also `python3-gi` |
 
+| `watch_video` (on by default) | Not a recorder: watches a video file on disk, whole or from `start` to `end` seconds. For a video the person attached, a game's or engine's own recording, a render. | ffmpeg only to cut a part |
+
 `record_screen` records whatever is on screen at that moment, so it is off unless you turn it on.
+
+### The model chooses how to watch
+
+Every tool above takes `mode`, which the agent picks for what it needs to see:
+
+- `motion` (the default): many frames at a lower resolution, for direction, speed, timing and smoothness.
+- `detail`: fewer frames at a higher resolution, for reading text and UI, small objects and layout.
+
+The plugin puts the mode next to the video's URL (`{"type": "video_url", "video_url": {"url": …, "mode": "detail"}}`, or on
+the `input_video` part). Strata reads it: motion is 12 frames a second at up to 640×360, detail is 4 frames a second at up
+to 1280×720. A server that does not know the field may ignore it. A video the person attaches goes with the server's
+default; the agent can watch it again in the other mode, or only a part of it, with `watch_video`.
 
 Screen capture backends:
 
@@ -42,8 +56,8 @@ Screen capture backends:
 | Windows | ffmpeg `gdigrab` | yes — full screen (Windows 11, OpenCode 2.6.4, ffmpeg 9.1); region capture not yet |
 
 Game engines: any game window works with `record_screen`. Godot can also record a scene itself without dropping frames
-(`godot --write-movie clip.avi --fixed-fps 30 --quit-after 120`). The agent can run that and open the file with `read`;
-the plugin passes the video on.
+(`godot --write-movie clip.avi --fixed-fps 30 --quit-after 120`). The agent can run that and open the file with
+`watch_video` (or `read`); the plugin passes the video on.
 
 In a test, the agent got a 2D page where a ball rolled right but spun backwards, with only the prompt "check that the
 animation looks right and fix anything that's wrong". It called `record_page` by itself, found the backwards spin in the
@@ -113,6 +127,7 @@ OpenCode installs npm plugins itself at startup. For a local checkout, use
 | `recordPage` | `true` | Add the `record_page` tool. |
 | `recordScreen` | `false` | Add the `record_screen` tool. |
 | `recordTab` | `true` | Add the `record_tab` tool. |
+| `watchVideo` | `true` | Add the `watch_video` tool. |
 | `maxSeconds` | `15` | Longest recording one tool call may ask for. |
 | `browser` | found on PATH or in the usual install folders (also `CHROME_PATH`) | Browser for `record_page`. |
 | `browserArgs` | none | Extra browser switches, for example GPU flags. |
@@ -134,6 +149,10 @@ input. The server cut each video into frame pairs itself.
 - OpenCode Desktop 2.6.6: an `.mp4` attached in the app (which sends only its path) reached the model, which described it
   with no tools allowed. `record_tab` recorded the built-in browser's tab (3 s, 40 screenshots, 13 per second), and the
   model found from the video that a rolling ball spun the wrong way.
+- Modes: a 6 s 1080p clip with a box moving left and a 16 px code in a corner, asked with no word about modes. The agent
+  watched it with `watch_video` in `motion`, then again in `detail`, then recorded a 4× zoom of the corner in `detail`,
+  and gave both the code and the motion right. On Strata the same clip is 8,232 prompt tokens in motion (72 frames at
+  640×360) and 10,680 in detail (24 frames at 1280×720).
 - Chat Completions only. The Responses path is covered by unit tests, not by a live run.
 
 Windows 11, OpenCode 2.6.4 (x64), ffmpeg 9.1 from winget, model served by Strata on a separate Linux host:
