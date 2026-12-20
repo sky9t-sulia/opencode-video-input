@@ -1,7 +1,8 @@
 # opencode-video-input
 
 An OpenCode V2 plugin that lets **video attachments reach models served over Chat Completions or Responses**, such as a local
-vLLM, SGLang or other OpenAI-compatible server running a video-capable model (Qwen-VL, Qwen4, …).
+vLLM, SGLang or other OpenAI-compatible server running a video-capable model (Qwen-VL, Qwen4, …). It also gives the agent
+tools to **record a web page or the screen and watch the video**.
 
 OpenCode 2.x replaces every video with this note unless the model is served over Google's APIs:
 
@@ -15,6 +16,37 @@ around that gate until OpenCode lifts it. Once it does, remove the plugin and no
 
 The model gets the real video in the conversation, not a text description written by a second model and not a pile of
 screenshots. This covers videos you attach and videos the agent opens itself with the `read` tool.
+
+## Tools: record what you built, then watch it
+
+The plugin also gives the agent two tools. Each returns an mp4 that goes straight to the model, so the agent can check
+anything that moves (animations, transitions, 2D or 3D scenes, games, physics, charts) instead of judging from screenshots.
+A screenshot shows one moment; a video shows direction, timing and smoothness.
+
+| Tool | Records | Needs |
+|---|---|---|
+| `record_page` (on by default) | A web page (URL or local `.html` file) in a headless browser. Returns the page's console errors and uncaught exceptions too. `script` runs JavaScript in the page before recording, for example to click or move the camera. | Chrome, Chromium or Edge, plus ffmpeg |
+| `record_screen` (opt-in: `"recordScreen": true`) | The real screen, or a region of it in screen pixels: desktop apps, games, native windows. | ffmpeg; on GNOME Wayland also `python3-gi` |
+
+`record_screen` records whatever is on screen at that moment, so it is off unless you turn it on.
+
+Screen capture backends:
+
+| System | Backend | Tested |
+|---|---|---|
+| Linux, GNOME on Wayland | GNOME Shell's screencast service | yes (GNOME 51) |
+| Linux, X11 | ffmpeg `x11grab` | not yet |
+| Linux, other Wayland desktops | `wf-recorder` | not yet |
+| macOS | ffmpeg `avfoundation` (grant Screen Recording to the app running OpenCode) | not yet |
+| Windows | ffmpeg `gdigrab` | not yet |
+
+Game engines: any game window works with `record_screen`. Godot can also record a scene itself without dropping frames
+(`godot --write-movie clip.avi --fixed-fps 30 --quit-after 120`). The agent can run that and open the file with `read`;
+the plugin passes the video on.
+
+In a test, the agent got a 2D page where a ball rolled right but spun backwards, with only the prompt "check that the
+animation looks right and fix anything that's wrong". It called `record_page` by itself, found the backwards spin in the
+video, fixed it, and recorded again to confirm the fix (Qwen4-35B-A3B through a local server).
 
 ## How it works
 
@@ -74,6 +106,12 @@ OpenCode installs npm plugins itself at startup. For a local checkout, use
 | `maxBytes` | 200 MiB | Largest inline video, in base64 characters. Larger videos are left to OpenCode. |
 | `debug` | `false` | Write a log of what the plugin does. OpenCode runs plugins in its background server, whose output you do not see. |
 | `logFile` | `opencode-video-input.log` in the temp folder | Where `debug` writes. |
+| `recordPage` | `true` | Add the `record_page` tool. |
+| `recordScreen` | `false` | Add the `record_screen` tool. |
+| `maxSeconds` | `15` | Longest recording one tool call may ask for. |
+| `browser` | found on PATH or in the usual install folders (also `CHROME_PATH`) | Browser for `record_page`. |
+| `browserArgs` | none | Extra browser switches, for example GPU flags. |
+| `ffmpeg` | found on PATH | ffmpeg executable. |
 
 ## Tested
 
@@ -98,7 +136,7 @@ was caught in one direct API test and missed in two OpenCode runs, while a bird 
 ## Development
 
 ```sh
-npm test        # node --test: the marker / restore logic in src/core.ts
+npm test        # node --test: the marker / restore logic (src/core.ts) and URL handling (src/recorder.ts)
 ```
 
 ## License

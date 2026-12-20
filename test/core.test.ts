@@ -100,3 +100,11 @@ test("the same video gets the same marker (stable prompts for prefix caches)", (
   small.put("data:video/mp4;base64,CCC")
   assert.equal(small.size, 2)
 })
+
+test("toUrl keeps URLs and turns paths into file:// URLs", async () => {
+  const { toUrl } = await import("../src/recorder.ts")
+  assert.equal(toUrl("https://example.com/a", "/x"), "https://example.com/a")
+  assert.equal(toUrl("about:blank", "/x"), "about:blank")
+  assert.equal(toUrl("game/index.html", "/home/me/proj"), "file:///home/me/proj/game/index.html")
+  assert.equal(toUrl("/abs/page.html", "/x"), "file:///abs/page.html")
+})

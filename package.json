@@ -1,15 +1,31 @@
 {
   "name": "opencode-video-input",
-  "version": "0.1.0",
-  "description": "OpenCode V2 plugin: send video attachments to Chat Completions and Responses models that accept video (works around the Gemini-only media gate, anomalyco/opencode#69773)",
+  "version": "0.2.0",
+  "description": "OpenCode V2 plugin: video for Chat Completions / Responses models. Carries video attachments past the Gemini-only media gate (anomalyco/opencode#69773), and adds record_page / record_screen tools so the agent can record what it built and watch it.",
   "type": "module",
   "license": "MIT",
-  "keywords": ["opencode", "opencode-plugin", "video", "multimodal", "vllm", "openai-compatible"],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "video",
+    "multimodal",
+    "screen-recording",
+    "animation",
+    "vllm",
+    "openai-compatible"
+  ],
   "exports": {
     ".": "./index.ts",
     "./server": "./index.ts"
   },
-  "files": ["index.ts", "src/core.ts", "README.md", "LICENSE"],
+  "files": [
+    "index.ts",
+    "src/core.ts",
+    "src/recorder.ts",
+    "src/screen.ts",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "test": "node --test test/"
   },
