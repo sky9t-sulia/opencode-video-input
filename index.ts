@@ -1,12 +1,14 @@
 // opencode-video-input: lets video attachments reach Chat Completions / Responses models that declare video input.
 // See README.md.  The logic is in src/core.ts; this file wires it to OpenCode V2's plugin hooks.
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import { Plugin } from "@opencode/plugin"
-import { hideVideos, MARK_OPEN, restoreVideos, VideoStore } from "./src/core.ts"
+import { hideVideos, MARK_OPEN, restoreVideos, VideoStore, type VideoLoader } from "./src/core.ts"
 import { recordPage, toUrl } from "./src/recorder.ts"
 import { recordScreen } from "./src/screen.ts"
+import { recordTab, shapeOf } from "./src/tab.ts"
 
 type Options = {
   /** Limit to these providers (provider IDs). Default: every provider. */
@@ -25,6 +27,8 @@ type Options = {
   recordPage?: boolean
   /** Add the record_screen tool (the real screen or a region of it). Default false: it records whatever is on screen. */
   recordScreen?: boolean
+  /** Add the record_tab tool (a tab of OpenCode Desktop's built-in browser, through OpenCode's browser tools). Default true. */
+  recordTab?: boolean
   /** Longest recording a tool call may ask for, in seconds. Default 15. */
   maxSeconds?: number
   /** Chrome / Chromium / Edge executable for record_page. Default: found on PATH or in the usual install folders. */
@@ -187,16 +191,101 @@ export default Plugin.define({
           return result(`Recorded ${secs} s of ${what} (${r.backend}, video ${r.width}x${r.height}). The video is attached.`, r.mp4, "screen.mp4", input.save_to, dir)
         },
       })
+    // OpenCode's own browser tools ("screenshot" in namespace "browser", "list" in "browser.tabs", ...), run as part of this
+    // tool call: same session, agent and permissions, so the person's browser rules apply to record_tab as to the agent.
+    const browserCall = (tctx: Record<string, any>) => async (name: string, input: Record<string, unknown>) => {
+      const dot = name.lastIndexOf(".")
+      const short = name.slice(dot + 1)
+      const ns = dot < 0 ? "browser" : `browser.${name.slice(0, dot)}`
+      const all = (await (ctx.tool as unknown as { list: () => Promise<any[]> }).list()) ?? []
+      const t = all.find((x) => x?.name === short && (x?.options?.namespace ?? x?.namespace) === ns) ?? all.find((x) => x?.name === `${ns}.${short}`)
+      if (!t?.execute) {
+        const seen = all.filter((x) => /browser/.test(String(x?.options?.namespace ?? x?.namespace ?? x?.name))).map((x) => `${x?.options?.namespace ?? x?.namespace}.${x?.name}`)
+        log("browser tool missing", name, seen.length ? seen : all.slice(0, 40).map((x) => x?.name))
+        throw new Error(`OpenCode's browser tool ${name} is not available to plugins here (OpenCode Desktop's built-in browser is needed)`)
+      }
+      return t.execute(input, { ...tctx, progress: typeof tctx.progress === "function" ? tctx.progress : () => {}, signal: tctx.signal })
+    }
+    if (opts.recordTab !== false)
+      tools.push({
+        name: "record_tab",
+        options: { codemode: false },
+        description:
+          "Record a short video of a tab in OpenCode's built-in browser (the browser pane beside the conversation), exactly as it " +
+          "is now, with whatever was clicked or typed in it, and watch it. Use it after opening or driving a page with the browser " +
+          "tools. The video is made of back-to-back screenshots of the tab, so it has fewer frames per second than record_page; " +
+          "use record_page for smooth motion of a page that does not need the tab's state. Optional `script` runs in the tab " +
+          "right before recording (for example to start an animation).",
+        input: {
+          type: "object",
+          properties: {
+            tab_id: { type: "string", description: "The tab (an id from the browser's tabs.list). Default: your active tab, else the person's selected tab." },
+            seconds: { type: "number", description: `How long to record, 0.5 to ${maxSeconds}. Default 3.` },
+            max_width: { type: "number", description: "Largest screenshot width in pixels, 100 to 4000. Default 960; smaller is faster." },
+            script: { type: "string", description: "JavaScript run in the tab right before recording." },
+            save_to: { type: "string", description: "Also save the mp4 to this path (relative to the project)." },
+          },
+          additionalProperties: false,
+        },
+        execute: async (input: any, tctx: { sessionID: string; signal?: AbortSignal }) => {
+          const dir = await sessionDir(tctx.sessionID)
+          log("record_tab context", shapeOf(Object.keys(tctx)))
+          const r = await recordTab({
+            call: browserCall(tctx),
+            tabID: typeof input.tab_id === "string" ? input.tab_id : undefined,
+            seconds: seconds(input.seconds, 3),
+            fps: 30,
+            maxWidth: int(input.max_width, 960, 100, 4000),
+            script: typeof input.script === "string" ? input.script : undefined,
+            ffmpeg: opts.ffmpeg,
+            signal: tctx.signal,
+            log,
+          })
+          const rate = r.frames / Math.max(0.001, r.seconds)
+          log("record_tab", r.tabID, r.url ?? "", `${r.seconds.toFixed(1)} s`, `${r.frames} frames`, `${rate.toFixed(1)} fps`, `${r.mp4.length} bytes`)
+          const what = r.url ? `${r.title ? `"${r.title}" ` : ""}${r.url}` : `tab ${r.tabID}`
+          const script = r.scriptResult === undefined ? "" : `\nScript result: ${JSON.stringify(r.scriptResult).slice(0, 500)}`
+          return result(`Recorded ${r.seconds.toFixed(1)} s of ${what} (${r.frames} screenshots, about ${rate.toFixed(1)} per second). The video is attached.${script}`, r.mp4, "tab.mp4", input.save_to, dir)
+        },
+      })
     if (tools.length)
       await ctx.tool.transform((editor) => {
         for (const t of tools) editor.add(t as never)
       })
 
+    // A video the user attached by path only (OpenCode Desktop does that for files it types as application/octet-stream):
+    // read from disk once per file version, a few kept.  Absolute paths only; a path from another machine is skipped.
+    const maxBytes = opts.maxBytes ?? 200 * 1024 * 1024
+    const files = new Map<string, string>()
+    const loadFile: VideoLoader = (path, mime) => {
+      try {
+        const file = path.startsWith("file:") ? fileURLToPath(path) : path
+        if (!isAbsolute(file)) return undefined
+        const st = statSync(file)
+        if (!st.isFile() || Math.ceil(st.size / 3) * 4 > maxBytes) {
+          log("attached video skipped", file, st.isFile() ? `${st.size} bytes is over maxBytes` : "not a file")
+          return undefined
+        }
+        const key = `${file}|${st.size}|${st.mtimeMs}`
+        let url = files.get(key)
+        if (!url) {
+          url = `data:${mime};base64,${readFileSync(file).toString("base64")}`
+          files.set(key, url)
+          while (files.size > 4) files.delete(files.keys().next().value as string)
+          log("attached video read", file, `${st.size} bytes`)
+        }
+        return url
+      } catch (e) {
+        log("attached video not readable", path, String(e))
+        return undefined
+      }
+    }
+
     await ctx.session.hook("context", async (event) => {
       const ok = await applies(event.model)
       log("context", `${event.model.providerID}/${event.model.id}`, "applies", ok)
       if (!ok) return
-      const n = hideVideos(event.messages as unknown as Record<string, any>[], store, opts.maxBytes)
+      const n = hideVideos(event.messages as unknown as Record<string, any>[], store, maxBytes, loadFile)
       if (n) log(`${n} video(s) carried past OpenCode's media gate`)
     })
 

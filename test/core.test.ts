@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { hideVideos, marker, MARK_OPEN, restoreVideos, splitMarkers, VideoStore } from "../src/core.ts"
+import { attachedVideoPaths, hideVideos, marker, MARK_OPEN, restoreVideos, splitMarkers, videoMimeOf, VideoStore } from "../src/core.ts"
 
 const b64 = Buffer.from("fake mp4 bytes").toString("base64")
 const dataUrl = `data:video/mp4;base64,${b64}`
@@ -89,6 +89,47 @@ test("unknown markers and other bodies are left alone", () => {
   assert.deepEqual(splitMarkers(text, store), [text])
   const gemini: any = { contents: [{ parts: [{ text }] }] }
   assert.equal(restoreVideos(gemini, store), 0)
+})
+
+test("a video attached by path only (OpenCode Desktop: application/octet-stream) is read and carried", () => {
+  const store = new VideoStore()
+  const read: string[] = []
+  const load = (path: string, mime: string) => (read.push(`${path} ${mime}`), path.includes("missing") ? undefined : dataUrl)
+  const text = "what is in this video?\nAttached file: `/home/me/Downloads/sample-5s.mp4`\nAttached file: `/home/me/notes.txt`\nAttached file: `/home/me/missing.webm`"
+  const messages: any[] = [
+    { role: "user", content: [{ type: "text", text }] },
+    { role: "assistant", content: [{ type: "text", text: "Attached file: `/home/me/other.mp4`" }] },
+  ]
+  assert.equal(hideVideos(messages, store, undefined, load), 1)
+  assert.deepEqual(read, ["/home/me/Downloads/sample-5s.mp4 video/mp4", "/home/me/missing.webm video/webm"])
+  assert.equal(messages[0].content.length, 2)
+  assert.equal(messages[0].content[0].text, text)
+  assert.ok(messages[0].content[1].text.startsWith(MARK_OPEN))
+  assert.equal(messages[1].content[0].text, "Attached file: `/home/me/other.mp4`")
+  const body: any = { messages: [{ role: "user", content: [{ type: "text", text: messages[0].content[0].text + messages[0].content[1].text }] }] }
+  assert.equal(restoreVideos(body, store), 1)
+  assert.deepEqual(body.messages[0].content[1], { type: "video_url", video_url: { url: dataUrl } })
+})
+
+test("attachment lines: backticks, a mention label, bare names; video extensions only", () => {
+  assert.deepEqual(attachedVideoPaths("Attached file (@clip.MOV): `C:\\Users\\me\\clip.MOV`"), ["C:\\Users\\me\\clip.MOV"])
+  assert.deepEqual(attachedVideoPaths("Attached file: /tmp/a.webm\nAttached file: /tmp/a.webm"), ["/tmp/a.webm"])
+  assert.deepEqual(attachedVideoPaths("Attached file: `src/app.ts`\nsee clip.mp4"), [])
+  assert.equal(videoMimeOf("x.mkv"), "video/x-matroska")
+  assert.equal(videoMimeOf("x.ts"), undefined)
+})
+
+test("a media part typed application/octet-stream with a video file name is carried as video", () => {
+  const store = new VideoStore()
+  const messages: any[] = [
+    { role: "user", content: [{ type: "media", media: { source: { type: "base64", data: b64 }, mediaType: "application/octet-stream" }, filename: "clip.webm" }] },
+  ]
+  let loaded = 0
+  assert.equal(hideVideos(messages, store, undefined, () => (loaded++, dataUrl)), 1)
+  assert.equal(loaded, 0)
+  const body: any = { messages: [{ role: "user", content: messages[0].content[0].text }] }
+  restoreVideos(body, store)
+  assert.deepEqual(body.messages[0].content, [{ type: "video_url", video_url: { url: `data:video/webm;base64,${b64}` } }])
 })
 
 test("the same video gets the same marker (stable prompts for prefix caches)", () => {

@@ -16,6 +16,36 @@ const MARK_RE = /⟦opencode-video-input:([0-9a-f]{24})⟧/g
 
 export const isVideoMime = (mime: unknown): boolean => typeof mime === "string" && /^video\//i.test(mime.trim())
 
+/** Video file extensions and their mime types (for files OpenCode attaches as application/octet-stream or by path only). */
+const VIDEO_EXT: Record<string, string> = {
+  mp4: "video/mp4", m4v: "video/x-m4v", mov: "video/quicktime", webm: "video/webm", mkv: "video/x-matroska",
+  avi: "video/x-msvideo", ogv: "video/ogg", mpg: "video/mpeg", mpeg: "video/mpeg", "3gp": "video/3gpp", wmv: "video/x-ms-wmv", flv: "video/x-flv",
+}
+
+/** The video mime type a file name implies, from its extension; undefined for anything else. */
+export const videoMimeOf = (name: unknown): string | undefined => {
+  if (typeof name !== "string") return undefined
+  const m = /\.([A-Za-z0-9]{2,5})$/.exec(name.trim())
+  return m ? VIDEO_EXT[m[1].toLowerCase()] : undefined
+}
+
+// OpenCode Desktop on Linux attaches a video as application/octet-stream and sends only its path, as a line in the user's
+// text: "Attached file: `/home/me/clip.mp4`" (or "Attached file (@clip.mp4): ...", or the name without backticks).
+const ATTACHED_RE = /Attached file(?: \([^)\n]*\))?: (?:`([^`\n]+)`|([^\n`]+))/g
+
+/** The video paths a user's text names as attachments, in order. */
+export const attachedVideoPaths = (text: string): string[] => {
+  const out: string[] = []
+  for (const m of text.matchAll(ATTACHED_RE)) {
+    const path = (m[1] ?? m[2] ?? "").trim()
+    if (path && videoMimeOf(path) && !out.includes(path)) out.push(path)
+  }
+  return out
+}
+
+/** Reads a video file named by path -> a data: URL, or undefined when it cannot or should not be read. */
+export type VideoLoader = (path: string, mime: string) => string | undefined
+
 export const marker = (token: string) => `${MARK_OPEN}${token}${MARK_CLOSE}`
 
 /** The videos hidden behind markers, newest last; the oldest go first past `limit` entries. */
@@ -57,7 +87,9 @@ const textPart = (text: string) => ({ type: "text", text })
 /** One message part: a video part -> a text marker (stored), anything else unchanged. */
 const hidePart = (part: AnyRecord, store: VideoStore, maxBytes: number): AnyRecord => {
   if (part?.type === "media") {
-    const mime = String(part.media?.mediaType ?? part.media?.source?.mediaType ?? "")
+    let mime = String(part.media?.mediaType ?? part.media?.source?.mediaType ?? "")
+    // a video attached as application/octet-stream (or with no type): its file name says what it is
+    if (!isVideoMime(mime) && (!mime || /^application\/octet-stream$/i.test(mime))) mime = videoMimeOf(part.filename ?? part.media?.filename) ?? mime
     if (!isVideoMime(mime)) return part
     const url = assetUrl(part.media, mime)
     if (!url || (url.startsWith("data:") && url.length > maxBytes)) return part
@@ -77,14 +109,18 @@ const hidePart = (part: AnyRecord, store: VideoStore, maxBytes: number): AnyReco
   return part
 }
 
-/** The session "context" hook's messages: every video part -> a marker.  Returns how many were hidden; edits `messages` in place. */
-export const hideVideos = (messages: AnyRecord[], store: VideoStore, maxBytes = 200 * 1024 * 1024): number => {
+/**
+ * The session "context" hook's messages: every video part -> a marker.  With `load`, a video file a user message names only by
+ * path ("Attached file: `/path/clip.mp4`") also gets a marker, right after that text.  Returns how many videos were hidden; edits
+ * `messages` in place.
+ */
+export const hideVideos = (messages: AnyRecord[], store: VideoStore, maxBytes = 200 * 1024 * 1024, load?: VideoLoader): number => {
   let count = 0
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i]
     if (!message || !Array.isArray(message.content)) continue
     let changed = false
-    const content = message.content.map((part: AnyRecord) => {
+    let content: AnyRecord[] = message.content.map((part: AnyRecord) => {
       const out = hidePart(part, store, maxBytes)
       if (out !== part) {
         changed = true
@@ -92,6 +128,22 @@ export const hideVideos = (messages: AnyRecord[], store: VideoStore, maxBytes = 
       }
       return out
     })
+    // a message that carries its video as a part already does not need its path read too
+    if (load && message.role === "user" && !changed) {
+      const expanded: AnyRecord[] = []
+      for (const part of content) {
+        expanded.push(part)
+        if (part?.type !== "text" || typeof part.text !== "string") continue
+        for (const path of attachedVideoPaths(part.text)) {
+          const url = load(path, videoMimeOf(path)!)
+          if (!url || (url.startsWith("data:") && url.length > maxBytes)) continue
+          expanded.push(textPart(marker(store.put(url))))
+          changed = true
+          count++
+        }
+      }
+      content = expanded
+    }
     if (changed) messages[i] = { ...message, content }
   }
   return count

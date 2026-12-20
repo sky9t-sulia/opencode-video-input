@@ -19,13 +19,14 @@ screenshots. This covers videos you attach and videos the agent opens itself wit
 
 ## Tools: record what you built, then watch it
 
-The plugin also gives the agent two tools. Each returns an mp4 that goes straight to the model, so the agent can check
+The plugin also gives the agent tools that record video. Each returns an mp4 that goes straight to the model, so the agent can check
 anything that moves (animations, transitions, 2D or 3D scenes, games, physics, charts) instead of judging from screenshots.
 A screenshot shows one moment; a video shows direction, timing and smoothness.
 
 | Tool | Records | Needs |
 |---|---|---|
 | `record_page` (on by default) | A web page (URL or local `.html` file) in a headless browser. Returns the page's console errors and uncaught exceptions too. `script` runs JavaScript in the page before recording, for example to click or move the camera. | Chrome, Chromium or Edge, plus ffmpeg |
+| `record_tab` (on by default) | A tab of OpenCode Desktop's built-in browser, as it is now, with whatever the agent or the person clicked or typed in it. It calls OpenCode's own browser tools, so the browser permissions you set apply. Fewer frames per second than `record_page` (see Limits). | OpenCode Desktop, ffmpeg |
 | `record_screen` (opt-in: `"recordScreen": true`) | The real screen, or a region of it in screen pixels: desktop apps, games, native windows. | ffmpeg; on GNOME Wayland also `python3-gi` |
 
 `record_screen` records whatever is on screen at that moment, so it is off unless you turn it on.
@@ -51,7 +52,10 @@ video, fixed it, and recorded again to confirm the fix (Qwen4-35B-A3B through a 
 ## How it works
 
 1. Session `context` hook (runs before OpenCode's media gate): each video part becomes a short text marker. The video is kept
-   in memory. The stored conversation is not changed.
+   in memory. The stored conversation is not changed. OpenCode Desktop on Linux attaches an `.mp4` as
+   `application/octet-stream` and sends only its path (``Attached file: `/home/me/clip.mp4` ``). The plugin reads such a
+   file from disk and carries it like an attached video. Only absolute paths are read: a path on the desktop machine that
+   the OpenCode server cannot reach is skipped.
 2. Session `http.request` hook (runs after OpenCode builds the provider request): each marker becomes a native video part
    again: `{"type":"video_url","video_url":{"url":"data:video/mp4;base64,…"}}` on Chat Completions,
    `{"type":"input_video","video_url":…}` on Responses. A video returned by a tool goes into a user message right after the
@@ -108,6 +112,7 @@ OpenCode installs npm plugins itself at startup. For a local checkout, use
 | `logFile` | `opencode-video-input.log` in the temp folder | Where `debug` writes. |
 | `recordPage` | `true` | Add the `record_page` tool. |
 | `recordScreen` | `false` | Add the `record_screen` tool. |
+| `recordTab` | `true` | Add the `record_tab` tool. |
 | `maxSeconds` | `15` | Longest recording one tool call may ask for. |
 | `browser` | found on PATH or in the usual install folders (also `CHROME_PATH`) | Browser for `record_page`. |
 | `browserArgs` | none | Extra browser switches, for example GPU flags. |
@@ -126,6 +131,9 @@ input. The server cut each video into frame pairs itself.
 - `record_page` with Chrome 159: the agent used it unprompted on a buggy 2D canvas animation, found the bug in the video,
   fixed it, and recorded again to confirm the fix. A 3-second recording took about 4 seconds.
 - `record_screen` on GNOME 51 (Wayland): full screen and a region, recorded and encoded.
+- OpenCode Desktop 2.6.6: an `.mp4` attached in the app (which sends only its path) reached the model, which described it
+  with no tools allowed. `record_tab` recorded the built-in browser's tab (3 s, 40 screenshots, 13 per second), and the
+  model found from the video that a rolling ball spun the wrong way.
 - Chat Completions only. The Responses path is covered by unit tests, not by a live run.
 
 Windows 11, OpenCode 2.6.4 (x64), ffmpeg 9.1 from winget, model served by Strata on a separate Linux host:
@@ -145,10 +153,10 @@ was caught in one direct API test and missed in two OpenCode runs, while a bird 
 - OpenCode still counts the marker as text, so its token estimate for the request is low by the size of the video.
 - This works around a deliberate OpenCode check. If a provider rejects the video, that request fails with the provider's
   error, but the stored session stays as it was.
-- The built-in OpenCode Desktop browser pane cannot be recorded by this plugin, or by any third-party plugin: the host
-  confines third-party plugins away from the session's browser tabs, and its DevTools allow-list has no
-  `Page.startScreencast`. Recording that pane is possible only agent-orchestrated (for example `MediaRecorder` inside the
-  page, retrieved through the browser tools), not as a plugin feature.
+- `record_tab` works only in a session that is open in OpenCode Desktop; elsewhere it says the browser is not attached.
+  OpenCode's browser tools offer screenshots but no `Page.startScreencast`, so its video is screenshots taken back to back:
+  about 13 per second on the PC it was tested on (one screenshot about 80 ms). Fast motion looks choppier than in
+  `record_page`.
 
 ## Development
 

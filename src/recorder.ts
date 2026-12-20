@@ -182,6 +182,30 @@ const run = (cmd: string, args: string[]) =>
     p.on("exit", (code) => (code === 0 ? ok() : fail(new Error(`ffmpeg failed (${code}): ${err.trim().split("\n").slice(-3).join(" | ")}`))))
   })
 
+/**
+ * Timed frames (base64 images, `t` in seconds) -> an H.264 mp4 at a constant `fps`: each frame is held until the next one
+ * arrived (the last until `end`), through an ffmpeg concat list.  Used by record_page and record_tab.
+ */
+export const encodeFrames = async (frames: Array<{ data: string; t: number }>, end: number, fps: number, ffmpeg: string, work: string, ext = "jpg") => {
+  frames.sort((a, b) => a.t - b.t)
+  const lines: string[] = []
+  for (let i = 0; i < frames.length; i++) {
+    const name = `f${String(i).padStart(5, "0")}.${ext}`
+    await writeFile(join(work, name), Buffer.from(frames[i].data, "base64"))
+    const next = i + 1 < frames.length ? frames[i + 1].t : end
+    lines.push(`file '${name}'`, `duration ${Math.max(0.001, next - frames[i].t).toFixed(4)}`)
+  }
+  lines.push(`file 'f${String(frames.length - 1).padStart(5, "0")}.${ext}'`)
+  await writeFile(join(work, "frames.txt"), lines.join("\n") + "\n")
+  const out = join(work, "recording.mp4")
+  await run(ffmpeg, [
+    "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", join(work, "frames.txt"),
+    "-vf", `fps=${fps},scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p`,
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-movflags", "+faststart", out,
+  ])
+  return readFile(out)
+}
+
 const consoleText = (args: any[] | undefined) =>
   (args ?? []).map((a) => (a?.value !== undefined ? String(a.value) : a?.description ?? a?.type ?? "")).join(" ").slice(0, 500)
 
@@ -244,24 +268,8 @@ export const recordPage = async (o: RecordOptions): Promise<Recording> => {
     const end = Date.now() / 1000
     await s("Page.stopScreencast").catch(() => {})
 
-    // ffmpeg concat list: each frame held until the next one arrived, then resampled to a constant frame rate
-    frames.sort((a, b) => a.t - b.t)
-    const lines: string[] = []
-    for (let i = 0; i < frames.length; i++) {
-      const name = `f${String(i).padStart(5, "0")}.jpg`
-      await writeFile(join(work, name), Buffer.from(frames[i].data, "base64"))
-      const next = i + 1 < frames.length ? frames[i + 1].t : end
-      lines.push(`file '${name}'`, `duration ${Math.max(0.001, next - frames[i].t).toFixed(4)}`)
-    }
-    lines.push(`file 'f${String(frames.length - 1).padStart(5, "0")}.jpg'`)
-    await writeFile(join(work, "frames.txt"), lines.join("\n") + "\n")
-    const out = join(work, "recording.mp4")
-    await run(ffmpeg, [
-      "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", join(work, "frames.txt"),
-      "-vf", `fps=${o.fps},scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p`,
-      "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-movflags", "+faststart", out,
-    ])
-    return { mp4: await readFile(out), frames: frames.length, seconds: end - start, console: logs }
+    const mp4 = await encodeFrames(frames, end, o.fps, ffmpeg, work)
+    return { mp4, frames: frames.length, seconds: end - start, console: logs }
   } finally {
     if (cdp) {
       await cdp.send("Browser.close").catch(() => {})
