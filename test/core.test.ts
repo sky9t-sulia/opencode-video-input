@@ -105,6 +105,16 @@ test("toUrl keeps URLs and turns paths into file:// URLs", async () => {
   const { toUrl } = await import("../src/recorder.ts")
   assert.equal(toUrl("https://example.com/a", "/x"), "https://example.com/a")
   assert.equal(toUrl("about:blank", "/x"), "about:blank")
-  assert.equal(toUrl("game/index.html", "/home/me/proj"), "file:///home/me/proj/game/index.html")
-  assert.equal(toUrl("/abs/page.html", "/x"), "file:///abs/page.html")
+  // resolve() rebases POSIX paths onto the current drive on Windows, so the
+  // fixtures have to be platform-native: the code is right, the fixtures were
+  // platform-blind.
+  const win = process.platform === "win32"
+  assert.equal(
+    toUrl("game/index.html", win ? "C:\\home\\me\\proj" : "/home/me/proj"),
+    win ? "file:///C:/home/me/proj/game/index.html" : "file:///home/me/proj/game/index.html",
+  )
+  assert.equal(
+    toUrl(win ? "C:\\abs\\page.html" : "/abs/page.html", "/x"),
+    win ? "file:///C:/abs/page.html" : "file:///abs/page.html",
+  )
 })
