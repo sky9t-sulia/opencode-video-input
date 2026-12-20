@@ -156,6 +156,10 @@ was caught in one direct API test and missed in two OpenCode runs, while a bird 
 npm test        # node --test: the marker / restore logic (src/core.ts) and URL handling (src/recorder.ts)
 ```
 
+`npm test` needs a Node with built-in TypeScript support: official builds >= 23.6 (or >= 22.6 with
+`--experimental-strip-types`); Node 24 is verified on both Windows and Linux. Some distro builds — e.g.
+Ubuntu's apt `nodejs` — are compiled without it and fail with `ERR_NO_TYPESCRIPT`.
+
 ## License
 
 MIT
