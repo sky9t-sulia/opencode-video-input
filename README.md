@@ -17,28 +17,33 @@ around that gate until OpenCode lifts it. Once it does, remove the plugin and no
 The model gets the real video in the conversation, not a text description written by a second model and not a pile of
 screenshots. This covers videos you attach and videos the agent opens itself with the `read` tool.
 
-## Tools: record what you built, then watch it
+## Tools: record motion, then watch it
 
-The plugin also gives the agent tools that record video. Each returns an mp4 that goes straight to the model, so the agent can check
-anything that moves (animations, transitions, 2D or 3D scenes, games, physics, charts) instead of judging from screenshots.
-A screenshot shows one moment; a video shows direction, timing and smoothness.
+The plugin also gives the agent tools that record video. Each returns an mp4 that goes straight to the model, so the agent can
+judge motion: direction, speed, timing, smoothness, physics, how an animation or transition plays.
+
+They are for motion only. To check how something looks (a scene, layout, colors, text, whether a page loaded), the agent should
+take a screenshot, and the tool descriptions say so. Every `record_*` tool also requires `motion`, the movement the agent wants
+to judge; if it cannot name one, it is told to take a screenshot instead. Pages have OpenCode's own browser screenshot
+(`tools.browser.screenshot`); for everything outside the browser the plugin adds `screenshot_screen`.
 
 | Tool | Records | Needs |
 |---|---|---|
 | `record_page` (on by default) | A web page (URL or local `.html` file) in a headless browser. Returns the page's console errors and uncaught exceptions too. `script` runs JavaScript in the page before recording, for example to click or move the camera. | Chrome, Chromium or Edge, plus ffmpeg |
 | `record_tab` (on by default) | A tab of OpenCode Desktop's built-in browser, as it is now, with whatever the agent or the person clicked or typed in it. It calls OpenCode's own browser tools, so the browser permissions you set apply. Fewer frames per second than `record_page` (see Limits). | OpenCode Desktop, ffmpeg |
 | `record_screen` (opt-in: `"recordScreen": true`) | The real screen, or a region of it in screen pixels: desktop apps, games, native windows. | ffmpeg; on GNOME Wayland also `python3-gi` |
-
+| `screenshot_screen` (on when `recordScreen` is) | Not a video: one still image of the real screen, or a region of it. The default way to check how a game, an editor or a desktop app looks. | ffmpeg; on Wayland see below |
 | `watch_video` (on by default) | Not a recorder: watches a video file on disk, whole or from `start` to `end` seconds. For a video the person attached, a game's or engine's own recording, a render. | ffmpeg only to cut a part |
 
-`record_screen` records whatever is on screen at that moment, so it is off unless you turn it on.
+`record_screen` and `screenshot_screen` capture whatever is on screen at that moment, so they are off unless you turn them on.
+`recordScreen` turns on both; `screenshotScreen` sets the screenshot alone.
 
 ### The model chooses how to watch
 
-Every tool above takes `mode`, which the agent picks for what it needs to see:
+Every video tool above takes `mode`, which the agent picks for what it needs to see:
 
 - `motion` (the default): many frames at a lower resolution, for direction, speed, timing and smoothness.
-- `detail`: fewer frames at a higher resolution, for reading text and UI, small objects and layout.
+- `detail`: fewer frames at a higher resolution, for small moving things and for text inside the video.
 
 The plugin puts the mode next to the video's URL (`{"type": "video_url", "video_url": {"url": …, "mode": "detail"}}`, or on
 the `input_video` part). Strata reads it: motion is 12 frames a second at up to 640×360, detail is 4 frames a second at up
@@ -53,7 +58,10 @@ Screen capture backends:
 | Linux, X11 | ffmpeg `x11grab` | not yet |
 | Linux, other Wayland desktops | `wf-recorder` | not yet |
 | macOS | ffmpeg `avfoundation` (grant Screen Recording to the app running OpenCode) | not yet |
-| Windows | ffmpeg `gdigrab` | yes — full screen (Windows 11, OpenCode 2.6.4, ffmpeg 9.1); region capture not yet |
+| Windows | ffmpeg `gdigrab` | yes — full screen and a region (Windows 11, ffmpeg 9.1) |
+
+`screenshot_screen` takes one frame from the same ffmpeg grabber (X11, macOS, Windows). On Wayland it uses `grim` (Sway,
+Hyprland and other wlroots desktops) or `spectacle` (KDE); on GNOME it takes the last frame of a one-second screencast.
 
 Game engines: any game window works with `record_screen`. Godot can also record a scene itself without dropping frames
 (`godot --write-movie clip.avi --fixed-fps 30 --quit-after 120`). The agent can run that and open the file with
@@ -126,6 +134,7 @@ OpenCode installs npm plugins itself at startup. For a local checkout, use
 | `logFile` | `opencode-video-input.log` in the temp folder | Where `debug` writes. |
 | `recordPage` | `true` | Add the `record_page` tool. |
 | `recordScreen` | `false` | Add the `record_screen` tool. |
+| `screenshotScreen` | same as `recordScreen` | Add the `screenshot_screen` tool. |
 | `recordTab` | `true` | Add the `record_tab` tool. |
 | `watchVideo` | `true` | Add the `watch_video` tool. |
 | `maxSeconds` | `15` | Longest recording one tool call may ask for. |
@@ -160,7 +169,12 @@ Windows 11, OpenCode 2.6.4 (x64), ffmpeg 9.1 from winget, model served by Strata
 - `record_page` end to end: Chrome found in `Program Files` without a PATH entry, headless recording, h264 1280×720 at
   30 fps, and the mp4 reaching the model as real video (verified by watching it) in 3 of 3 runs, twice deterministic.
 - `record_screen` backend: full-screen `gdigrab` recorded and encoded (2560×1600 at 30 fps), frames verified as real
-  desktop content. Region capture was not exercised.
+  desktop content.
+- `screenshot_screen` and `record_screen`, full screen and a region, called directly rather than by a model in OpenCode. A
+  screenshot took about 0.3 s.
+
+`screenshot_screen` on Linux: only the choice of program and its arguments was checked (X11, GNOME, KDE and wlroots, with
+stand-in capture programs), not yet a capture on a real desktop.
 
 What the model makes of a video is up to the model and the server's sampling. For example, a 6-spoke wheel turning backwards
 was caught in one direct API test and missed in two OpenCode runs, while a bird flying backwards was caught every time.

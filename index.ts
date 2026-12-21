@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url"
 import { Plugin } from "@opencode/plugin"
 import { hideVideos, MARK_OPEN, restoreVideos, videoKey, videoMimeOf, VideoStore, type VideoLoader } from "./src/core.ts"
 import { findFfmpeg, recordPage, toUrl, trimVideo } from "./src/recorder.ts"
-import { recordScreen } from "./src/screen.ts"
+import { recordScreen, screenshotScreen, type Region } from "./src/screen.ts"
 import { recordTab, shapeOf } from "./src/tab.ts"
 
 type Options = {
@@ -27,6 +27,8 @@ type Options = {
   recordPage?: boolean
   /** Add the record_screen tool (the real screen or a region of it). Default false: it records whatever is on screen. */
   recordScreen?: boolean
+  /** Add the screenshot_screen tool (one still image of the real screen or a region of it). Default: the same as recordScreen. */
+  screenshotScreen?: boolean
   /** Add the record_tab tool (a tab of OpenCode Desktop's built-in browser, through OpenCode's browser tools). Default true. */
   recordTab?: boolean
   /** Add the watch_video tool (a video file, whole or a part, in a chosen mode). Default true. */
@@ -117,11 +119,11 @@ export default Plugin.define({
         modes.set(videoKey(uri), mode)
         while (modes.size > 256) modes.delete(modes.keys().next().value as string)
       }
-      // said when the model reads the result: what it is looking at, and the other way to look
+      // said when the model reads the result: what it is looking at, and what the other mode is for
       const how =
         mode === "detail"
-          ? ` Mode: detail (fewer frames, higher resolution). If the motion is hard to follow, call the tool again with mode "motion".`
-          : ` Mode: ${mode ?? "default"} (many frames, lower resolution). If small text or fine detail is hard to read, call the tool again with mode "detail".`
+          ? ` Mode: detail (fewer frames, higher resolution). Mode "motion" shows more frames, if the movement is hard to follow.`
+          : ` Mode: ${mode ?? "default"} (many frames, lower resolution). Mode "detail" is sharper, if what moves or changes is too small to make out.`
       return {
         content: [
           { type: "text" as const, text: text + note + how },
@@ -136,22 +138,95 @@ export default Plugin.define({
       description:
         "How the server samples the video. \"motion\" (the default): many frames at a lower resolution, for direction, speed, " +
         "timing and smoothness (animations, physics, anything moving fast). \"detail\": fewer frames at a higher resolution, " +
-        "for reading text and UI, small objects and layout. Watch again in the other mode when the first look was not enough.",
+        "for small moving things and for text inside the video.",
     }
+    // The record_* tools sit in the model's direct tool list, while OpenCode's own screenshot tool is reached through code mode
+    // (tools.browser.screenshot), so without a clear limit models record a video for every visual check.
+    const MOTION_ONLY =
+      "Only for judging MOTION: direction, speed, timing, smoothness, flicker, physics, how an animation or transition plays. " +
+      "Do NOT use it to see how something looks: a scene, layout, colors, lighting, models, text, UI, or whether a page or app " +
+      "loaded or a change worked. For those take a screenshot, even when the thing is a game, a 3D scene or an animated page. " +
+      "A screenshot is the default way to look; record only when a still image cannot answer the question. "
+    const MOTION_PROP = {
+      type: "string",
+      description:
+        "The movement to judge, as a question a still image cannot answer, for example \"does the wheel spin the way it rolls?\" " +
+        "or \"does the menu slide in without a jump?\". If you cannot name one, do not record: take a screenshot.",
+    }
+    // said with every recording, so one recording does not lead to a second one for the still things
+    const judge = (motion: unknown) =>
+      `${typeof motion === "string" && motion.trim() ? ` To judge: ${motion.trim().slice(0, 300)}` : ""}` +
+      "\nUse this video for the motion only. To check how things look, take a screenshot; do not record again for that."
+    const REGION_PROPS = {
+      x: { type: "number", description: "Left edge of the region, in screen pixels (with y, width and height)." },
+      y: { type: "number", description: "Top edge of the region." },
+      width: { type: "number", description: "Region width." },
+      height: { type: "number", description: "Region height." },
+    }
+    const regionOf = (input: any): Region | undefined =>
+      [input.x, input.y, input.width, input.height].every((v) => typeof v === "number")
+        ? { x: Math.round(input.x), y: Math.round(input.y), width: Math.round(input.width), height: Math.round(input.height) }
+        : undefined
+    const regionText = (r: Region | undefined) => (r ? `the region ${r.width}x${r.height} at (${r.x}, ${r.y})` : "the whole screen")
+    const screenshots = opts.screenshotScreen ?? opts.recordScreen === true
     const tools: Array<Record<string, unknown>> = []
+    if (screenshots)
+      tools.push({
+        name: "screenshot_screen",
+        options: { codemode: false },
+        description:
+          "Take a screenshot of the real screen, all of it or a region, and look at it. This is the default way to check how " +
+          "something outside a browser page looks: a game or its scene, an editor (Unity, Godot, Blender), a desktop app, a native " +
+          "window. Give x, y, width and height (screen pixels) for one window or area; a smaller region shows small text and " +
+          "detail more sharply. It captures what is on screen now, so bring the window to the front first. For a web page, prefer " +
+          "OpenCode's browser tools (tools.browser.screenshot).",
+        input: {
+          type: "object",
+          properties: {
+            ...REGION_PROPS,
+            save_to: { type: "string", description: "Also save the image to this path, as a .jpg (relative to the project)." },
+          },
+          additionalProperties: false,
+        },
+        execute: async (input: any, tctx: { sessionID: string }) => {
+          const region = regionOf(input)
+          const r = await screenshotScreen({ region, maxSide: 1920, ffmpeg: opts.ffmpeg })
+          log("screenshot_screen", r.backend, region ?? "full screen", `${r.jpeg.length} bytes`)
+          let note = ""
+          if (input.save_to) {
+            const path = resolve(await sessionDir(tctx.sessionID), String(input.save_to))
+            mkdirSync(dirname(path), { recursive: true })
+            writeFileSync(path, r.jpeg)
+            note = ` Saved to ${path}.`
+          }
+          // a scaled image's pixels are not screen pixels: say so, since the next call's region is in screen pixels
+          const scale = (region?.width ?? r.sourceWidth) / r.width
+          const scaled =
+            Math.abs(scale - 1) < 0.001
+              ? ""
+              : ` Scaled from ${region?.width ?? r.sourceWidth}x${region?.height ?? r.sourceHeight}: multiply positions in the image by ${scale.toFixed(3)} to get screen pixels${region ? " from the region's corner" : ""}.`
+          return {
+            content: [
+              { type: "text" as const, text: `Screenshot of ${regionText(region)} (image ${r.width}x${r.height}).${scaled}${note}` },
+              { type: "file" as const, uri: `data:image/jpeg;base64,${r.jpeg.toString("base64")}`, mime: "image/jpeg", name: "screen.jpg" },
+            ],
+          }
+        },
+      })
     if (opts.recordPage !== false)
       tools.push({
         name: "record_page",
         options: { codemode: false },
         description:
           "Record a short video of a web page (a URL or a local .html file) running in a headless browser, and watch it. " +
-          "Use it whenever something moves or changes over time: animations, transitions, 2D or 3D scenes, games, physics, " +
-          "charts, scrolling, loading states. A screenshot shows one moment; a video shows direction, timing and smoothness. " +
-          "The page's console errors and uncaught exceptions are returned too. Optional `script` runs in the page right before " +
+          MOTION_ONLY +
+          "Screenshots of a page come from OpenCode's browser tools (tools.browser.screenshot), or from a headless browser's " +
+          "--screenshot switch, opened with the read tool. The page's console errors and uncaught exceptions are returned too. Optional `script` runs in the page right before " +
           "recording (for example to click a button, start an animation or move the camera).",
         input: {
           type: "object",
           properties: {
+            motion: MOTION_PROP,
             url: { type: "string", description: "http(s) URL, file:// URL, or a path to an .html file (relative to the project)" },
             seconds: { type: "number", description: `How long to record, 0.5 to ${maxSeconds}. Default 3.` },
             width: { type: "number", description: "Viewport width in pixels. Default 1280." },
@@ -162,7 +237,7 @@ export default Plugin.define({
             save_to: { type: "string", description: "Also save the mp4 to this path (relative to the project)." },
             mode: MODE_PROP,
           },
-          required: ["url"],
+          required: ["url", "motion"],
           additionalProperties: false,
         },
         execute: async (input: any, tctx: { sessionID: string; signal?: AbortSignal }) => {
@@ -183,7 +258,7 @@ export default Plugin.define({
           })
           log("record_page", url, `${r.seconds.toFixed(1)} s`, `${r.frames} frames`, `${r.mp4.length} bytes`)
           const logs = r.console.length ? `\nPage console (${r.console.length}):\n${r.console.slice(-20).join("\n")}` : "\nPage console: no errors or warnings."
-          return result(`Recorded ${r.seconds.toFixed(1)} s of ${url} (${r.frames} frames captured). The video is attached.${logs}`, r.mp4, "page.mp4", input.save_to, dir, modeOf(input.mode))
+          return result(`Recorded ${r.seconds.toFixed(1)} s of ${url} (${r.frames} frames captured). The video is attached.${judge(input.motion)}${logs}`, r.mp4, "page.mp4", input.save_to, dir, modeOf(input.mode))
         },
       })
     if (opts.recordScreen === true)
@@ -191,32 +266,34 @@ export default Plugin.define({
         name: "record_screen",
         options: { codemode: false },
         description:
-          "Record a short video of the real screen, all of it or a region, and watch it. Use it for anything that moves outside " +
-          "a browser page: desktop apps, games, native windows, editors, emulators. Give x, y, width and height (screen pixels) to " +
-          "record just one window or area. A screenshot shows one moment; a video shows direction, timing and smoothness.",
+          "Record a short video of the real screen, all of it or a region, and watch it: for movement outside a browser page, in " +
+          "desktop apps, games, native windows, editors, emulators. " +
+          MOTION_ONLY +
+          (screenshots
+            ? "Take that screenshot with the screenshot_screen tool. "
+            : "Take that screenshot with the app's or engine's own screenshot command, or a screen capture from the shell, and " +
+              "open the image with the read tool. ") +
+          "Give x, y, width and height (screen pixels) to record just one window or area.",
         input: {
           type: "object",
           properties: {
+            motion: MOTION_PROP,
             seconds: { type: "number", description: `How long to record, 0.5 to ${maxSeconds}. Default 3.` },
-            x: { type: "number", description: "Left edge of the region, in screen pixels (with y, width and height)." },
-            y: { type: "number", description: "Top edge of the region." },
-            width: { type: "number", description: "Region width." },
-            height: { type: "number", description: "Region height." },
+            ...REGION_PROPS,
             fps: { type: "number", description: "Frame rate of the video. Default 15." },
             save_to: { type: "string", description: "Also save the mp4 to this path (relative to the project)." },
             mode: MODE_PROP,
           },
+          required: ["motion"],
           additionalProperties: false,
         },
         execute: async (input: any, tctx: { sessionID: string; signal?: AbortSignal }) => {
           const dir = await sessionDir(tctx.sessionID)
-          const hasRegion = [input.x, input.y, input.width, input.height].every((v) => typeof v === "number")
-          const region = hasRegion ? { x: Math.round(input.x), y: Math.round(input.y), width: Math.round(input.width), height: Math.round(input.height) } : undefined
+          const region = regionOf(input)
           const secs = seconds(input.seconds, 3)
           const r = await recordScreen({ seconds: secs, region, fps: int(input.fps, 15, 1, 60), maxSide: 1920, ffmpeg: opts.ffmpeg, signal: tctx.signal })
           log("record_screen", r.backend, region ?? "full screen", `${r.mp4.length} bytes`)
-          const what = region ? `the region ${region.width}x${region.height} at (${region.x}, ${region.y})` : "the whole screen"
-          return result(`Recorded ${secs} s of ${what} (${r.backend}, video ${r.width}x${r.height}). The video is attached.`, r.mp4, "screen.mp4", input.save_to, dir, modeOf(input.mode))
+          return result(`Recorded ${secs} s of ${regionText(region)} (${r.backend}, video ${r.width}x${r.height}). The video is attached.${judge(input.motion)}`, r.mp4, "screen.mp4", input.save_to, dir, modeOf(input.mode))
         },
       })
     // OpenCode's own browser tools ("screenshot" in namespace "browser", "list" in "browser.tabs", ...), run as part of this
@@ -240,13 +317,15 @@ export default Plugin.define({
         options: { codemode: false },
         description:
           "Record a short video of a tab in OpenCode's built-in browser (the browser pane beside the conversation), exactly as it " +
-          "is now, with whatever was clicked or typed in it, and watch it. Use it after opening or driving a page with the browser " +
-          "tools. The video is made of back-to-back screenshots of the tab, so it has fewer frames per second than record_page; " +
+          "is now, with whatever was clicked or typed in it, and watch it. " +
+          MOTION_ONLY +
+          "Screenshots of the tab come from OpenCode's browser tools (tools.browser.screenshot). The video is made of back-to-back screenshots of the tab, so it has fewer frames per second than record_page; " +
           "use record_page for smooth motion of a page that does not need the tab's state. Optional `script` runs in the tab " +
           "right before recording (for example to start an animation).",
         input: {
           type: "object",
           properties: {
+            motion: MOTION_PROP,
             tab_id: { type: "string", description: "The tab (an id from the browser's tabs.list). Default: your active tab, else the person's selected tab." },
             seconds: { type: "number", description: `How long to record, 0.5 to ${maxSeconds}. Default 3.` },
             max_width: { type: "number", description: "Largest screenshot width in pixels, 100 to 4000. Default 960; smaller is faster." },
@@ -254,6 +333,7 @@ export default Plugin.define({
             save_to: { type: "string", description: "Also save the mp4 to this path (relative to the project)." },
             mode: MODE_PROP,
           },
+          required: ["motion"],
           additionalProperties: false,
         },
         execute: async (input: any, tctx: { sessionID: string; signal?: AbortSignal }) => {
@@ -274,7 +354,7 @@ export default Plugin.define({
           log("record_tab", r.tabID, r.url ?? "", `${r.seconds.toFixed(1)} s`, `${r.frames} frames`, `${rate.toFixed(1)} fps`, `${r.mp4.length} bytes`)
           const what = r.url ? `${r.title ? `"${r.title}" ` : ""}${r.url}` : `tab ${r.tabID}`
           const script = r.scriptResult === undefined ? "" : `\nScript result: ${JSON.stringify(r.scriptResult).slice(0, 500)}`
-          return result(`Recorded ${r.seconds.toFixed(1)} s of ${what} (${r.frames} screenshots, about ${rate.toFixed(1)} per second). The video is attached.${script}`, r.mp4, "tab.mp4", input.save_to, dir, modeOf(input.mode))
+          return result(`Recorded ${r.seconds.toFixed(1)} s of ${what} (${r.frames} screenshots, about ${rate.toFixed(1)} per second). The video is attached.${judge(input.motion)}${script}`, r.mp4, "tab.mp4", input.save_to, dir, modeOf(input.mode))
         },
       })
     if (opts.watchVideo !== false)
@@ -284,7 +364,8 @@ export default Plugin.define({
         description:
           "Watch a video file: one the person attached, one a program wrote (a game's or engine's own recording, a render, a " +
           "screen capture), or any other on disk. Choose `mode` for what you need to see, and `start` / `end` to watch only a " +
-          "part of a long video. Use it again in the other mode, or on a shorter part, when one look was not enough.",
+          "part of a long video. Use it again in the other mode, or on a shorter part, when one look was not enough. It is for " +
+          "videos that already exist: do not record one just to check how something looks, take a screenshot.",
         input: {
           type: "object",
           properties: {

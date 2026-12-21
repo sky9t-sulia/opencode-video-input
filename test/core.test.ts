@@ -160,6 +160,13 @@ test("the same video gets the same marker (stable prompts for prefix caches)", (
   assert.equal(small.size, 2)
 })
 
+test("fitWithin scales down to the long side and never up", async () => {
+  const { fitWithin } = await import("../src/screen.ts")
+  assert.deepEqual(fitWithin(2560, 1600, 1920), { width: 1920, height: 1200 })
+  assert.deepEqual(fitWithin(1080, 3840, 1920), { width: 540, height: 1920 })
+  assert.deepEqual(fitWithin(400, 300, 1920), { width: 400, height: 300 })
+})
+
 test("toUrl keeps URLs and turns paths into file:// URLs", async () => {
   const { toUrl } = await import("../src/recorder.ts")
   assert.equal(toUrl("https://example.com/a", "/x"), "https://example.com/a")
