@@ -1,5 +1,6 @@
-// Records a web page to an mp4: headless Chrome / Chromium / Edge driven over the DevTools protocol (no npm dependencies),
-// frames from Page.startScreencast, encoded with ffmpeg.  Used by the record_video tool (index.ts).
+// Opens a web page in headless Chrome / Chromium / Edge, driven over the DevTools protocol (no npm dependencies), and records it
+// to an mp4 (frames from Page.startScreencast, encoded with ffmpeg) or takes one screenshot of it.  Used by the record_page and
+// screenshot_page tools (index.ts).
 import { spawn, type ChildProcess } from "node:child_process"
 import { existsSync } from "node:fs"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
@@ -7,21 +8,24 @@ import { tmpdir } from "node:os"
 import { delimiter, isAbsolute, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
-export type RecordOptions = {
+export type PageOptions = {
   url: string
-  seconds: number
   width: number
   height: number
-  /** Wait after the page's load event before recording, in ms. */
+  /** Wait after the page's load event before recording or taking the screenshot, in ms. */
   waitMs: number
-  /** Output frame rate of the mp4. */
-  fps: number
-  /** JavaScript evaluated in the page right before recording starts (a promise is awaited). */
+  /** JavaScript evaluated in the page right before that (a promise is awaited). */
   script?: string
   browser?: string
-  ffmpeg?: string
   extraArgs?: string[]
   signal?: AbortSignal
+}
+
+export type RecordOptions = PageOptions & {
+  seconds: number
+  /** Output frame rate of the mp4. */
+  fps: number
+  ffmpeg?: string
 }
 
 export type Recording = {
@@ -139,7 +143,7 @@ const withTimeout = <T>(p: Promise<T>, ms: number, what: string) =>
   Promise.race([p, new Promise<T>((_, fail) => setTimeout(() => fail(new Error(`${what} timed out after ${ms / 1000} s`)), ms))])
 
 /** Starts the browser headless with a DevTools port; resolves with its WebSocket URL. */
-const launch = (browser: string, profile: string, o: RecordOptions): Promise<{ proc: ChildProcess; ws: string }> =>
+const launch = (browser: string, profile: string, o: PageOptions): Promise<{ proc: ChildProcess; ws: string }> =>
   new Promise((ok, fail) => {
     const args = [
       "--headless=new",
@@ -228,12 +232,21 @@ export const trimVideo = async (file: string, start: number | undefined, end: nu
 const consoleText = (args: any[] | undefined) =>
   (args ?? []).map((a) => (a?.value !== undefined ? String(a.value) : a?.description ?? a?.type ?? "")).join(" ").slice(0, 500)
 
-/** Opens `o.url`, records `o.seconds` of it and returns the mp4. */
-export const recordPage = async (o: RecordOptions): Promise<Recording> => {
+type OpenPage = {
+  /** Sends a DevTools command to the page. */
+  send: (method: string, params?: object) => Promise<any>
+  /** Listens to the page's DevTools events. */
+  on: (listener: (method: string, params: any) => void) => void
+  /** Console errors, warnings and uncaught exceptions so far, oldest first. */
+  logs: string[]
+  /** A temporary folder, removed afterwards. */
+  work: string
+}
+
+/** Opens `o.url` in a headless browser, waits, runs `o.script`, hands the page to `use`, and closes everything. */
+const withPage = async <T>(o: PageOptions, use: (page: OpenPage) => Promise<T>): Promise<T> => {
   const browser = findBrowser(o.browser)
   if (!browser) throw new Error("no Chrome, Chromium or Edge found (set the plugin's browser option or CHROME_PATH)")
-  const ffmpeg = findFfmpeg(o.ffmpeg)
-  if (!ffmpeg) throw new Error("ffmpeg was not found on PATH (set the plugin's ffmpeg option)")
   const work = await mkdtemp(join(tmpdir(), "opencode-video-"))
   const profile = join(work, "profile")
   let proc: ChildProcess | undefined
@@ -247,17 +260,12 @@ export const recordPage = async (o: RecordOptions): Promise<Recording> => {
     const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true })
     const s = (method: string, params: object = {}) => cdp!.send(method, params, sessionId)
 
-    const frames: Array<{ data: string; t: number }> = []
-    let recording = false
     let loaded: () => void = () => {}
     const load = new Promise<void>((r) => (loaded = r))
     cdp.on((method, params, sid) => {
       if (sid !== sessionId) return
       if (method === "Page.loadEventFired") loaded()
-      else if (method === "Page.screencastFrame") {
-        void s("Page.screencastFrameAck", { sessionId: params.sessionId }).catch(() => {})
-        if (recording) frames.push({ data: params.data, t: params.metadata?.timestamp ?? Date.now() / 1000 })
-      } else if (method === "Runtime.consoleAPICalled" && (params.type === "error" || params.type === "warning" || params.type === "assert"))
+      else if (method === "Runtime.consoleAPICalled" && (params.type === "error" || params.type === "warning" || params.type === "assert"))
         logs.push(`console.${params.type}: ${consoleText(params.args)}`)
       else if (method === "Runtime.exceptionThrown") {
         const d = params.exceptionDetails
@@ -276,19 +284,7 @@ export const recordPage = async (o: RecordOptions): Promise<Recording> => {
       const r = await s("Runtime.evaluate", { expression: o.script, awaitPromise: true, returnByValue: true })
       if (r.exceptionDetails) logs.push(`script: ${r.exceptionDetails.exception?.description?.split("\n")[0] ?? r.exceptionDetails.text}`)
     }
-    // frames arrive when the page paints; a still page sends few or none, so a first screenshot marks the start
-    const start = Date.now() / 1000
-    const first = await s("Page.captureScreenshot", { format: "jpeg", quality: 85 })
-    frames.push({ data: first.data, t: start })
-    recording = true
-    await s("Page.startScreencast", { format: "jpeg", quality: 85, maxWidth: o.width, maxHeight: o.height, everyNthFrame: 1 })
-    await sleep(o.seconds * 1000, o.signal)
-    recording = false
-    const end = Date.now() / 1000
-    await s("Page.stopScreencast").catch(() => {})
-
-    const mp4 = await encodeFrames(frames, end, o.fps, ffmpeg, work)
-    return { mp4, frames: frames.length, seconds: end - start, console: logs }
+    return await use({ send: s, on: (l) => cdp!.on((method, params, sid) => sid === sessionId && l(method, params)), logs, work })
   } finally {
     if (cdp) {
       await cdp.send("Browser.close").catch(() => {})
@@ -301,3 +297,50 @@ export const recordPage = async (o: RecordOptions): Promise<Recording> => {
     await rm(work, { recursive: true, force: true }).catch(() => {})
   }
 }
+
+/** Opens `o.url`, records `o.seconds` of it and returns the mp4. */
+export const recordPage = async (o: RecordOptions): Promise<Recording> => {
+  const ffmpeg = findFfmpeg(o.ffmpeg)
+  if (!ffmpeg) throw new Error("ffmpeg was not found on PATH (set the plugin's ffmpeg option)")
+  return withPage(o, async ({ send, on, logs, work }) => {
+    const frames: Array<{ data: string; t: number }> = []
+    let recording = false
+    on((method, params) => {
+      if (method !== "Page.screencastFrame") return
+      void send("Page.screencastFrameAck", { sessionId: params.sessionId }).catch(() => {})
+      if (recording) frames.push({ data: params.data, t: params.metadata?.timestamp ?? Date.now() / 1000 })
+    })
+    // frames arrive when the page paints; a still page sends few or none, so a first screenshot marks the start
+    const start = Date.now() / 1000
+    const first = await send("Page.captureScreenshot", { format: "jpeg", quality: 85 })
+    frames.push({ data: first.data, t: start })
+    recording = true
+    await send("Page.startScreencast", { format: "jpeg", quality: 85, maxWidth: o.width, maxHeight: o.height, everyNthFrame: 1 })
+    await sleep(o.seconds * 1000, o.signal)
+    recording = false
+    const end = Date.now() / 1000
+    await send("Page.stopScreencast").catch(() => {})
+
+    const mp4 = await encodeFrames(frames, end, o.fps, ffmpeg, work)
+    return { mp4, frames: frames.length, seconds: end - start, console: logs }
+  })
+}
+
+/** The tallest full-page screenshot, in pixels: taller ones get too small to read once a model scales them down. */
+export const MAX_PAGE_HEIGHT = 6000
+
+export type PageScreenshot = { jpeg: Buffer; width: number; height: number; pageHeight: number; console: string[] }
+
+/** Opens `o.url` and returns one JPEG of the viewport, or of the page from its top down to MAX_PAGE_HEIGHT with `fullPage`. */
+export const screenshotPage = (o: PageOptions & { fullPage?: boolean }): Promise<PageScreenshot> =>
+  withPage(o, async ({ send, logs }) => {
+    const size = (await send("Page.getLayoutMetrics")).cssContentSize
+    const pageHeight = Math.max(o.height, Math.ceil(size?.height ?? o.height))
+    const height = o.fullPage ? Math.max(o.height, Math.min(pageHeight, MAX_PAGE_HEIGHT)) : o.height
+    const shot = await send("Page.captureScreenshot", {
+      format: "jpeg",
+      quality: 90,
+      ...(height > o.height ? { captureBeyondViewport: true, clip: { x: 0, y: 0, width: o.width, height, scale: 1 } } : {}),
+    })
+    return { jpeg: Buffer.from(shot.data, "base64"), width: o.width, height, pageHeight, console: logs }
+  })

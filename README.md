@@ -24,14 +24,19 @@ judge motion: direction, speed, timing, smoothness, physics, how an animation or
 
 They are for motion only. To check how something looks (a scene, layout, colors, text, whether a page loaded), the agent should
 take a screenshot, and the tool descriptions say so. Every `record_*` tool also requires `motion`, the movement the agent wants
-to judge; if it cannot name one, it is told to take a screenshot instead. Pages have OpenCode's own browser screenshot
-(`tools.browser.screenshot`); for everything outside the browser the plugin adds `screenshot_screen`.
+to judge; if it cannot name one, it is told to take a screenshot instead. For that the plugin adds `screenshot_page` and
+`screenshot_screen`, as easy for the agent to reach as the recorders.
+
+`screenshot_page` uses a headless browser: one call, the same size every time, and it works in the terminal too. OpenCode's own
+browser screenshot (`tools.browser.screenshot`) exists only in OpenCode Desktop. The agent is told to use that one when the page
+is already open in the built-in browser, or needs its login or state.
 
 | Tool | Records | Needs |
 |---|---|---|
 | `record_page` (on by default) | A web page (URL or local `.html` file) in a headless browser. Returns the page's console errors and uncaught exceptions too. `script` runs JavaScript in the page before recording, for example to click or move the camera. | Chrome, Chromium or Edge, plus ffmpeg |
 | `record_tab` (on by default) | A tab of OpenCode Desktop's built-in browser, as it is now, with whatever the agent or the person clicked or typed in it. It calls OpenCode's own browser tools, so the browser permissions you set apply. Fewer frames per second than `record_page` (see Limits). | OpenCode Desktop, ffmpeg |
 | `record_screen` (opt-in: `"recordScreen": true`) | The real screen, or a region of it in screen pixels: desktop apps, games, native windows. | ffmpeg; on GNOME Wayland also `python3-gi` |
+| `screenshot_page` (on when `recordPage` is) | Not a video: one still image of a web page (URL or local `.html` file) in a headless browser, the viewport or the full page. Returns the console errors too, and takes `script` like `record_page`. | Chrome, Chromium or Edge |
 | `screenshot_screen` (on when `recordScreen` is) | Not a video: one still image of the real screen, or a region of it. The default way to check how a game, an editor or a desktop app looks. | ffmpeg; on Wayland see below |
 | `watch_video` (on by default) | Not a recorder: watches a video file on disk, whole or from `start` to `end` seconds. For a video the person attached, a game's or engine's own recording, a render. | ffmpeg only to cut a part |
 
@@ -134,6 +139,7 @@ OpenCode installs npm plugins itself at startup. For a local checkout, use
 | `logFile` | `opencode-video-input.log` in the temp folder | Where `debug` writes. |
 | `recordPage` | `true` | Add the `record_page` tool. |
 | `recordScreen` | `false` | Add the `record_screen` tool. |
+| `screenshotPage` | same as `recordPage` | Add the `screenshot_page` tool. |
 | `screenshotScreen` | same as `recordScreen` | Add the `screenshot_screen` tool. |
 | `recordTab` | `true` | Add the `record_tab` tool. |
 | `watchVideo` | `true` | Add the `watch_video` tool. |
@@ -172,6 +178,11 @@ Windows 11, OpenCode 2.6.4 (x64), ffmpeg 9.1 from winget, model served by Strata
   desktop content.
 - `screenshot_screen` and `record_screen`, full screen and a region, called directly rather than by a model in OpenCode. A
   screenshot took about 0.3 s.
+
+Tool choice, Windows 11, OpenCode 2.6.6 in the terminal, Qwen4-35B-A3B on Strata, prompts that name no tool: asked how a page or
+the screen looks, the agent recorded a video in 4 of 4 runs on 0.2.4 and took only screenshots in 7 of 7 on 0.2.5. Asked whether
+a ball rolls the right way, it recorded and found the backwards spin in every run on both. Not yet tried in OpenCode Desktop,
+where the built-in browser is available.
 
 `screenshot_screen` on Linux: only the choice of program and its arguments was checked (X11, GNOME, KDE and wlroots, with
 stand-in capture programs), not yet a capture on a real desktop.

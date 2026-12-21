@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { Plugin } from "@opencode/plugin"
 import { hideVideos, MARK_OPEN, restoreVideos, videoKey, videoMimeOf, VideoStore, type VideoLoader } from "./src/core.ts"
-import { findFfmpeg, recordPage, toUrl, trimVideo } from "./src/recorder.ts"
+import { findFfmpeg, recordPage, screenshotPage, toUrl, trimVideo } from "./src/recorder.ts"
 import { recordScreen, screenshotScreen, type Region } from "./src/screen.ts"
 import { recordTab, shapeOf } from "./src/tab.ts"
 
@@ -27,6 +27,8 @@ type Options = {
   recordPage?: boolean
   /** Add the record_screen tool (the real screen or a region of it). Default false: it records whatever is on screen. */
   recordScreen?: boolean
+  /** Add the screenshot_page tool (one still image of a web page in a headless browser). Default: the same as recordPage. */
+  screenshotPage?: boolean
   /** Add the screenshot_screen tool (one still image of the real screen or a region of it). Default: the same as recordScreen. */
   screenshotScreen?: boolean
   /** Add the record_tab tool (a tab of OpenCode Desktop's built-in browser, through OpenCode's browser tools). Default true. */
@@ -141,7 +143,8 @@ export default Plugin.define({
         "for small moving things and for text inside the video.",
     }
     // The record_* tools sit in the model's direct tool list, while OpenCode's own screenshot tool is reached through code mode
-    // (tools.browser.screenshot), so without a clear limit models record a video for every visual check.
+    // (tools.browser.screenshot) and exists only in OpenCode Desktop.  So without a clear limit, and a screenshot tool as easy to
+    // reach (screenshot_page, screenshot_screen), models record a video for every visual check.
     const MOTION_ONLY =
       "Only for judging MOTION: direction, speed, timing, smoothness, flicker, physics, how an animation or transition plays. " +
       "Do NOT use it to see how something looks: a scene, layout, colors, lighting, models, text, UI, or whether a page or app " +
@@ -168,8 +171,71 @@ export default Plugin.define({
         ? { x: Math.round(input.x), y: Math.round(input.y), width: Math.round(input.width), height: Math.round(input.height) }
         : undefined
     const regionText = (r: Region | undefined) => (r ? `the region ${r.width}x${r.height} at (${r.x}, ${r.y})` : "the whole screen")
+    const pageShots = opts.screenshotPage ?? opts.recordPage !== false
     const screenshots = opts.screenshotScreen ?? opts.recordScreen === true
+    // a screenshot tool's result, saved too when asked
+    const still = async (text: string, jpeg: Buffer, name: string, saveTo: unknown, sessionID: string) => {
+      let note = ""
+      if (saveTo) {
+        const path = resolve(await sessionDir(sessionID), String(saveTo))
+        mkdirSync(dirname(path), { recursive: true })
+        writeFileSync(path, jpeg)
+        note = ` Saved to ${path}.`
+      }
+      return {
+        content: [
+          { type: "text" as const, text: text + note },
+          { type: "file" as const, uri: `data:image/jpeg;base64,${jpeg.toString("base64")}`, mime: "image/jpeg", name },
+        ],
+      }
+    }
+    const consoleNote = (lines: string[]) =>
+      lines.length ? `\nPage console (${lines.length}):\n${lines.slice(-20).join("\n")}` : "\nPage console: no errors or warnings."
     const tools: Array<Record<string, unknown>> = []
+    if (pageShots)
+      tools.push({
+        name: "screenshot_page",
+        options: { codemode: false },
+        description:
+          "Take a screenshot of a web page (a URL or a local .html file) in a headless browser, and look at it. This is the default " +
+          "way to check how a page looks: layout, colors, text, UI, a chart, one moment of a game or 3D scene, or whether the page " +
+          "loads. The page's console errors and uncaught exceptions are returned too. Optional `script` runs in the page right " +
+          "before the screenshot (for example to click a button, scroll or move the camera). It opens the page fresh, " +
+          "without anyone's login or clicks, and works everywhere. Only if you have OpenCode's built-in browser AND the page is " +
+          "already open in it, or needs its login or state, capture that tab with the browser tools (tools.browser.screenshot) " +
+          "instead. With no built-in browser, always use this tool; do not search for another one.",
+        input: {
+          type: "object",
+          properties: {
+            url: { type: "string", description: "http(s) URL, file:// URL, or a path to an .html file (relative to the project)" },
+            width: { type: "number", description: "Viewport width in pixels. Default 1280." },
+            height: { type: "number", description: "Viewport height in pixels. Default 720." },
+            full_page: { type: "boolean", description: "The whole page from top to bottom, not only the viewport. Default false." },
+            wait_ms: { type: "number", description: "Wait after the page has loaded before the screenshot, in ms. Default 1000." },
+            script: { type: "string", description: "JavaScript run in the page right before the screenshot; a returned promise is awaited." },
+            save_to: { type: "string", description: "Also save the image to this path, as a .jpg (relative to the project)." },
+          },
+          required: ["url"],
+          additionalProperties: false,
+        },
+        execute: async (input: any, tctx: { sessionID: string; signal?: AbortSignal }) => {
+          const url = toUrl(String(input.url), await sessionDir(tctx.sessionID))
+          const r = await screenshotPage({
+            url,
+            width: int(input.width, 1280, 160, 3840),
+            height: int(input.height, 720, 120, 2160),
+            fullPage: input.full_page === true,
+            waitMs: int(input.wait_ms, 1000, 0, 60_000),
+            script: typeof input.script === "string" ? input.script : undefined,
+            browser: opts.browser,
+            extraArgs: opts.browserArgs,
+            signal: tctx.signal,
+          })
+          log("screenshot_page", url, `${r.width}x${r.height}`, `${r.jpeg.length} bytes`)
+          const more = r.pageHeight > r.height ? ` The page is ${r.pageHeight} pixels tall; this shows ${input.full_page === true ? `the first ${r.height}` : "the viewport only"}.` : ""
+          return still(`Screenshot of ${url} (${r.width}x${r.height}).${more}${consoleNote(r.console)}`, r.jpeg, "page.jpg", input.save_to, tctx.sessionID)
+        },
+      })
     if (screenshots)
       tools.push({
         name: "screenshot_screen",
@@ -178,8 +244,8 @@ export default Plugin.define({
           "Take a screenshot of the real screen, all of it or a region, and look at it. This is the default way to check how " +
           "something outside a browser page looks: a game or its scene, an editor (Unity, Godot, Blender), a desktop app, a native " +
           "window. Give x, y, width and height (screen pixels) for one window or area; a smaller region shows small text and " +
-          "detail more sharply. It captures what is on screen now, so bring the window to the front first. For a web page, prefer " +
-          "OpenCode's browser tools (tools.browser.screenshot).",
+          "detail more sharply. It captures what is on screen now, so bring the window to the front first." +
+          (pageShots ? " For a web page use screenshot_page." : ""),
         input: {
           type: "object",
           properties: {
@@ -192,25 +258,13 @@ export default Plugin.define({
           const region = regionOf(input)
           const r = await screenshotScreen({ region, maxSide: 1920, ffmpeg: opts.ffmpeg })
           log("screenshot_screen", r.backend, region ?? "full screen", `${r.jpeg.length} bytes`)
-          let note = ""
-          if (input.save_to) {
-            const path = resolve(await sessionDir(tctx.sessionID), String(input.save_to))
-            mkdirSync(dirname(path), { recursive: true })
-            writeFileSync(path, r.jpeg)
-            note = ` Saved to ${path}.`
-          }
           // a scaled image's pixels are not screen pixels: say so, since the next call's region is in screen pixels
           const scale = (region?.width ?? r.sourceWidth) / r.width
           const scaled =
             Math.abs(scale - 1) < 0.001
               ? ""
               : ` Scaled from ${region?.width ?? r.sourceWidth}x${region?.height ?? r.sourceHeight}: multiply positions in the image by ${scale.toFixed(3)} to get screen pixels${region ? " from the region's corner" : ""}.`
-          return {
-            content: [
-              { type: "text" as const, text: `Screenshot of ${regionText(region)} (image ${r.width}x${r.height}).${scaled}${note}` },
-              { type: "file" as const, uri: `data:image/jpeg;base64,${r.jpeg.toString("base64")}`, mime: "image/jpeg", name: "screen.jpg" },
-            ],
-          }
+          return still(`Screenshot of ${regionText(region)} (image ${r.width}x${r.height}).${scaled}`, r.jpeg, "screen.jpg", input.save_to, tctx.sessionID)
         },
       })
     if (opts.recordPage !== false)
@@ -220,8 +274,11 @@ export default Plugin.define({
         description:
           "Record a short video of a web page (a URL or a local .html file) running in a headless browser, and watch it. " +
           MOTION_ONLY +
-          "Screenshots of a page come from OpenCode's browser tools (tools.browser.screenshot), or from a headless browser's " +
-          "--screenshot switch, opened with the read tool. The page's console errors and uncaught exceptions are returned too. Optional `script` runs in the page right before " +
+          (pageShots
+            ? "Take that screenshot with the screenshot_page tool. "
+            : "Take that screenshot with a headless browser's --screenshot switch from the shell, and open the image with the read tool. ") +
+          "It opens the page fresh; for the motion of a page already open in OpenCode's built-in browser, use record_tab if you " +
+          "have it. The page's console errors and uncaught exceptions are returned too. Optional `script` runs in the page right before " +
           "recording (for example to click a button, start an animation or move the camera).",
         input: {
           type: "object",
@@ -257,8 +314,7 @@ export default Plugin.define({
             signal: tctx.signal,
           })
           log("record_page", url, `${r.seconds.toFixed(1)} s`, `${r.frames} frames`, `${r.mp4.length} bytes`)
-          const logs = r.console.length ? `\nPage console (${r.console.length}):\n${r.console.slice(-20).join("\n")}` : "\nPage console: no errors or warnings."
-          return result(`Recorded ${r.seconds.toFixed(1)} s of ${url} (${r.frames} frames captured). The video is attached.${judge(input.motion)}${logs}`, r.mp4, "page.mp4", input.save_to, dir, modeOf(input.mode))
+          return result(`Recorded ${r.seconds.toFixed(1)} s of ${url} (${r.frames} frames captured). The video is attached.${judge(input.motion)}${consoleNote(r.console)}`, r.mp4, "page.mp4", input.save_to, dir, modeOf(input.mode))
         },
       })
     if (opts.recordScreen === true)
@@ -319,7 +375,8 @@ export default Plugin.define({
           "Record a short video of a tab in OpenCode's built-in browser (the browser pane beside the conversation), exactly as it " +
           "is now, with whatever was clicked or typed in it, and watch it. " +
           MOTION_ONLY +
-          "Screenshots of the tab come from OpenCode's browser tools (tools.browser.screenshot). The video is made of back-to-back screenshots of the tab, so it has fewer frames per second than record_page; " +
+          "Screenshots of the tab come from OpenCode's browser tools (tools.browser.screenshot). The video is made of " +
+          "back-to-back screenshots of the tab, so it has fewer frames per second than record_page; " +
           "use record_page for smooth motion of a page that does not need the tab's state. Optional `script` runs in the tab " +
           "right before recording (for example to start an animation).",
         input: {
