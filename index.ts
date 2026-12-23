@@ -79,12 +79,15 @@ export default Plugin.define({
       return cache.models.find((m) => m.providerID === ref.providerID && (m.id === ref.id || m.modelID === ref.id))
     }
 
+    // Only a model whose capabilities.input lists "video" can use the plugin (or any model, with the force option)
+    const takesVideo = (info: ModelInfo | undefined) => opts.force === true || info?.capabilities?.input?.includes("video") === true
+
     const applies = async (ref: { providerID: string; id: string }) => {
       if (opts.providers?.length && !opts.providers.includes(ref.providerID)) return false
       if (opts.excludeProviders?.includes(ref.providerID)) return false
       const info = await lookup(ref)
       if (NATIVE_PACKAGE.test(info?.package ?? "")) return false
-      return opts.force === true || info?.capabilities?.input?.includes("video") === true
+      return takesVideo(info)
     }
 
     // ---- tools that record video for the model to watch ----
@@ -494,7 +497,16 @@ export default Plugin.define({
       }
     }
 
+    // The tools are registered for every model, so they are taken out of each request to a model without video input
+    const hideTools = async (event: { model: { providerID: string; id: string }; tools: Record<string, unknown> }) => {
+      if (takesVideo(await lookup(event.model))) return
+      for (const t of tools) delete event.tools[t.name as string]
+    }
+    await ctx.session.hook("compaction", hideTools)
+    await ctx.session.hook("generate", hideTools)
+
     await ctx.session.hook("context", async (event) => {
+      await hideTools(event)
       const ok = await applies(event.model)
       log("context", `${event.model.providerID}/${event.model.id}`, "applies", ok)
       if (!ok) return
